@@ -13,6 +13,7 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Ta
 
 use crate::audio::{self, Audio, Cmd};
 use crate::fretboard::{self, Board, Kind, Labels, TUNINGS};
+use crate::jam::{self, Mix};
 use crate::lessons::LESSONS;
 use crate::player;
 use crate::quiz::{self, Level, Question, Rng};
@@ -77,6 +78,9 @@ pub struct App {
     score: (u32, u32),
     streak: u32,
     rng: Rng,
+    jam: bool,
+    /// Root and scale the band was last given.
+    jam_sent: Option<(usize, usize)>,
 }
 
 impl App {
@@ -116,6 +120,8 @@ impl App {
             score: (0, 0),
             streak: 0,
             rng: Rng::seeded(),
+            jam: false,
+            jam_sent: None,
         };
         app.new_question();
         app
@@ -291,6 +297,42 @@ impl App {
         }
     }
 
+    fn toggle_jam(&mut self) {
+        self.jam = !self.jam;
+        if self.jam {
+            self.sync_jam();
+            self.status = "The band is playing: ringed notes are the chord's. j stops it.".into();
+        } else {
+            self.send(Cmd::Jam(None));
+            self.jam_sent = None;
+            self.status = "Band stopped.".into();
+        }
+    }
+
+    /// Give the band a new pattern when the root or scale changed under it.
+    fn sync_jam(&mut self) {
+        if !self.jam || self.jam_sent == Some((self.root, self.scale)) {
+            return;
+        }
+        let v = jam::vamp(&SCALES[self.scale]);
+        let mix = Mix {
+            drums: true,
+            bass: true,
+            guitar: true,
+        };
+        let p = jam::pattern(&v, self.root_note(), v.groove.bpm, mix);
+        self.send(Cmd::Jam(Some(p)));
+        self.jam_sent = Some((self.root, self.scale));
+    }
+
+    /// The chord the band is on, with the beat: `None` when no jam is playing.
+    fn jam_now(&self) -> Option<(jam::Vamp, jam::Place)> {
+        let step = self.audio.as_ref()?.jam_step().filter(|_| self.jam)?;
+        let v = jam::vamp(&SCALES[self.scale]);
+        let p = v.locate(step);
+        Some((v, p))
+    }
+
     fn on_key(&mut self, k: KeyEvent) {
         if self.help {
             self.help = false;
@@ -307,6 +349,9 @@ impl App {
             }
             KeyCode::Char('x') => {
                 self.send(Cmd::Stop);
+                if self.jam {
+                    self.toggle_jam();
+                }
                 self.drone = false;
                 self.status = "Silence.".into();
                 return;
@@ -402,6 +447,7 @@ impl App {
             KeyCode::Char('a') => self.play_scale(),
             KeyCode::Char('c') => self.play_chord(),
             KeyCode::Char('d') => self.toggle_drone(),
+            KeyCode::Char('j') => self.toggle_jam(),
             KeyCode::Char('f') => {
                 self.frets = if self.frets == 24 { 12 } else { 24 };
                 self.cursor.1 = self.cursor.1.min(self.frets);
@@ -524,6 +570,7 @@ fn draw_board(
     board: &Board,
     cursor: Option<(usize, u8)>,
     first: &mut u8,
+    chord: Option<u16>,
 ) -> BoardHit {
     let prefix = board
         .tuning
@@ -571,6 +618,14 @@ fn draw_board(
                 None if fr == 0 => ("   ".to_string(), grid),
                 None => ("───".to_string(), grid),
             };
+            if let (Some(mask), Some(_)) = (chord, &board.cells[s][fr as usize]) {
+                let pc = (board.tuning.open[s] + fr) % 12;
+                style = if mask & 1 << pc != 0 {
+                    style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                } else {
+                    style.add_modifier(Modifier::DIM)
+                };
+            }
             if here {
                 style = style.add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
             }
@@ -871,7 +926,11 @@ fn draw_fretboard(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(board_area);
     f.render_widget(block, board_area);
     let mut first = app.first_fret;
-    app.hit = draw_board(f, inner, &board, Some(app.cursor), &mut first);
+    let band = app.jam_now();
+    let mask = band
+        .as_ref()
+        .map(|(v, p)| v.chords[p.chord].pc_mask(root.pc()));
+    app.hit = draw_board(f, inner, &board, Some(app.cursor), &mut first, mask);
     app.first_fret = first;
 
     let cur = board.cells[app.cursor.0][app.cursor.1 as usize].as_ref();
@@ -900,7 +959,37 @@ fn draw_fretboard(f: &mut Frame, area: Rect, app: &mut App) {
             )
             .into(),
         ]),
+        match &band {
+            Some((v, p)) => {
+                let c = &v.chords[p.chord];
+                let beats: String = (0..4)
+                    .map(|b| if b == p.beat { '●' } else { '·' })
+                    .collect();
+                let all: Vec<String> = v.chords.iter().map(|c| c.name(root)).collect();
+                Line::from(vec![
+                    Span::styled("Band:   ", label),
+                    format!(" {} ", c.name(root)).black().on_yellow().bold(),
+                    format!(" {}  ", c.numeral()).yellow(),
+                    beats.yellow().bold(),
+                    Span::styled(format!("   {}   ", all.join(" | ")), label),
+                    "underlined".bold().underlined(),
+                    " = chord tones".into(),
+                ])
+            }
+            None => Line::from(vec![
+                Span::styled("Band:   ", label),
+                "j".bold(),
+                " starts a backing band in this mode".into(),
+            ]),
+        },
     ];
+    let mut legend_text = legend_text;
+    if let Some((v, p)) = &band {
+        legend_text.push(Line::from(Span::styled(
+            format!("        {}", jam::tip(s, v, p.chord, root)),
+            Style::new().italic(),
+        )));
+    }
     f.render_widget(Paragraph::new(legend_text), legend);
 }
 
@@ -1003,7 +1092,7 @@ fn draw_compare(f: &mut Frame, area: Rect, app: &mut App) {
     let inner = block.inner(board_area);
     f.render_widget(block, board_area);
     let mut first = 0;
-    app.hit = draw_board(f, inner, &board, None, &mut first);
+    app.hit = draw_board(f, inner, &board, None, &mut first, None);
     let legend_text = Line::from(vec![
         " 1 ".white().on_red().bold(),
         " root  ".into(),
@@ -1109,7 +1198,7 @@ fn draw_exercises(f: &mut Frame, area: Rect, app: &mut App) {
         let inner = block.inner(board_area);
         f.render_widget(block, board_area);
         let mut first = 0;
-        app.hit = draw_board(f, inner, &board, Some(app.cursor), &mut first);
+        app.hit = draw_board(f, inner, &board, Some(app.cursor), &mut first, None);
     } else {
         f.render_widget(
             Paragraph::new(lines)
@@ -1137,6 +1226,7 @@ Fretboard
   p / P          next / previous position (fingering box)
   a              play the scale      c  play the tonic chord
   d              drone on the root   l  note names / degrees
+  j              jam: a backing band plays the mode's chords
   t              change tuning       f  12 / 24 frets
 
 Compare
@@ -1150,7 +1240,7 @@ Exercises
   space          listen again";
     let area = f.area();
     let w = 62.min(area.width);
-    let h = 34.min(area.height);
+    let h = 35.min(area.height);
     let rect = Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height - h) / 2,
@@ -1175,8 +1265,11 @@ pub fn run() -> std::io::Result<()> {
     execute!(stdout(), EnableMouseCapture)?;
     let result = (|| -> std::io::Result<()> {
         while !app.quit {
+            app.sync_jam();
             terminal.draw(|f| draw(f, &mut app))?;
-            if event::poll(Duration::from_millis(100))? {
+            // Redraw often enough for the beat to tick while the band plays.
+            let wait = if app.jam { 30 } else { 100 };
+            if event::poll(Duration::from_millis(wait))? {
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
                     Event::Mouse(m)

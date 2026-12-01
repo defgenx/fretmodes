@@ -1,5 +1,10 @@
-//! Synthesised guitar sound: Karplus-Strong plucked strings plus a sustained drone.
-//! No samples are shipped; everything is generated in the audio callback.
+//! Synthesised guitar sound: Karplus-Strong plucked strings, a sustained drone, and the
+//! backing band of the Jam tab (plucked bass and guitar over embedded drum one-shots).
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use crate::jam::{Inst, Pattern};
 
 pub struct NoteEvent {
     pub midi: u8,
@@ -10,6 +15,9 @@ pub struct NoteEvent {
 pub enum Cmd {
     Notes(Vec<NoteEvent>),
     Drone(Option<u8>),
+    /// Start, change or stop the backing track. A new pattern keeps the current place in the loop.
+    Jam(Option<Pattern>),
+    /// Silence the notes and the drone; a running jam carries on.
     Stop,
 }
 
@@ -46,18 +54,17 @@ struct Pluck {
     ap_c: f32,
     ap_x1: f32,
     ap_y1: f32,
-    age: u32,
 }
 
 impl Pluck {
-    fn new(sr: f32, freq: f32, velocity: f32, seed: &mut u32) -> Pluck {
+    /// `bright` (0..1) is how much of the pick noise's treble survives the first pass.
+    fn new(sr: f32, freq: f32, velocity: f32, bright: f32, seed: &mut u32) -> Pluck {
         // Loop delay = n samples - 0.5 (averaging with the *next* sample) + d (allpass) = sr/freq.
         let period = sr / freq;
         let n = ((period + 0.4).floor() as usize).max(2);
         let d = period + 0.5 - n as f32;
         let ap_c = (1.0 - d) / (1.0 + d);
         let mut lp = 0.0;
-        let bright = 0.35 + 0.5 * velocity;
         let buf = (0..n)
             .map(|_| {
                 *seed ^= *seed << 13;
@@ -77,7 +84,6 @@ impl Pluck {
             ap_c,
             ap_x1: 0.0,
             ap_y1: 0.0,
-            age: 0,
         }
     }
 
@@ -90,9 +96,87 @@ impl Pluck {
         self.ap_y1 = y;
         self.buf[self.idx] = y;
         self.idx = (self.idx + 1) % n;
-        self.age += 1;
         out
     }
+}
+
+/// Drum one-shots made with ElevenLabs by `scripts/drum-kit.py`: raw s16le mono, in `Inst::DRUMS` order.
+const KIT_RATE: f32 = 32_000.0;
+const KIT_PCM: [&[u8]; 6] = [
+    include_bytes!("../assets/drums/kick.pcm"),
+    include_bytes!("../assets/drums/snare.pcm"),
+    include_bytes!("../assets/drums/hat.pcm"),
+    include_bytes!("../assets/drums/open_hat.pcm"),
+    include_bytes!("../assets/drums/rim.pcm"),
+    include_bytes!("../assets/drums/crash.pcm"),
+];
+
+/// The kit decoded to floats, each sample peak-normalised.
+fn kit() -> Vec<Vec<f32>> {
+    KIT_PCM
+        .iter()
+        .map(|pcm| {
+            let s: Vec<f32> = pcm
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b) as f32)
+                .collect();
+            let peak = s.iter().fold(1.0f32, |m, v| m.max(v.abs()));
+            s.into_iter().map(|v| v / peak).collect()
+        })
+        .collect()
+}
+
+fn drum_index(i: Inst) -> Option<usize> {
+    Inst::DRUMS.iter().position(|&d| d == i)
+}
+
+enum Src {
+    Pluck(Pluck),
+    Sample { drum: usize, pos: f32 },
+}
+
+struct Voice {
+    src: Src,
+    /// `None` for notes played from the app; the jam's instrument otherwise.
+    inst: Option<Inst>,
+    gain: f32,
+    /// Fades to zero once the voice is muted by a newer note on the same instrument.
+    env: f32,
+    muted: bool,
+    age: u32,
+}
+
+struct Trigger {
+    at: u64,
+    midi: u8,
+    vel: f32,
+    inst: Option<Inst>,
+}
+
+struct Seq {
+    pat: Pattern,
+    /// Position in the loop, in steps.
+    pos: f64,
+    last: Option<u32>,
+}
+
+/// Value of the playhead when no jam is running.
+const NO_JAM: u32 = u32::MAX;
+
+/// The DSP core, independent of the audio backend so it can be unit tested.
+pub struct Engine {
+    sr: f32,
+    clock: u64,
+    pending: Vec<Trigger>,
+    voices: Vec<Voice>,
+    drone: Option<Drone>,
+    seq: Option<Seq>,
+    playhead: Arc<AtomicU32>,
+    kit: Vec<Vec<f32>>,
+    mute_coef: f32,
+    seed: u32,
 }
 
 struct Drone {
@@ -117,18 +201,8 @@ impl Drone {
     }
 }
 
-/// The DSP core, independent of the audio backend so it can be unit tested.
-pub struct Engine {
-    sr: f32,
-    clock: u64,
-    pending: Vec<(u64, u8, f32)>,
-    voices: Vec<Pluck>,
-    drone: Option<Drone>,
-    seed: u32,
-}
-
 impl Engine {
-    const MAX_VOICES: usize = 24;
+    const MAX_VOICES: usize = 48;
 
     pub fn new(sr: f32) -> Engine {
         Engine {
@@ -137,16 +211,35 @@ impl Engine {
             pending: Vec::new(),
             voices: Vec::new(),
             drone: None,
+            seq: None,
+            playhead: Arc::new(AtomicU32::new(NO_JAM)),
+            kit: kit(),
+            // A muted voice fades out in about 30 ms.
+            mute_coef: (-1.0 / (0.004 * sr)).exp(),
             seed: 0x9e37_79b9,
         }
+    }
+
+    /// The loop step being played, shared with the UI thread.
+    pub fn playhead(&self) -> Arc<AtomicU32> {
+        self.playhead.clone()
+    }
+
+    fn ms(&self, ms: f32) -> u64 {
+        (ms * self.sr / 1000.0) as u64
     }
 
     pub fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Notes(evs) => {
                 for e in evs {
-                    let at = self.clock + (e.at_ms as f32 * self.sr / 1000.0) as u64;
-                    self.pending.push((at, e.midi, e.velocity));
+                    let at = self.clock + self.ms(e.at_ms as f32);
+                    self.pending.push(Trigger {
+                        at,
+                        midi: e.midi,
+                        vel: e.velocity,
+                        inst: None,
+                    });
                 }
             }
             Cmd::Drone(Some(midi)) => {
@@ -171,9 +264,33 @@ impl Engine {
                     d.target = 0.0;
                 }
             }
+            Cmd::Jam(Some(pat)) => {
+                let len = pat.steps.len().max(1) as f64;
+                self.seq = Some(match self.seq.take() {
+                    Some(s) => Seq {
+                        pos: s.pos % len,
+                        last: s.last,
+                        pat,
+                    },
+                    None => Seq {
+                        pat,
+                        pos: 0.0,
+                        last: None,
+                    },
+                });
+            }
+            Cmd::Jam(None) => {
+                self.seq = None;
+                self.playhead.store(NO_JAM, Ordering::Relaxed);
+                self.pending.retain(|t| t.inst.is_none());
+                self.voices
+                    .iter_mut()
+                    .filter(|v| v.inst.is_some())
+                    .for_each(|v| v.muted = true);
+            }
             Cmd::Stop => {
-                self.pending.clear();
-                self.voices.clear();
+                self.pending.retain(|t| t.inst.is_some());
+                self.voices.retain(|v| v.inst.is_some());
                 if let Some(d) = &mut self.drone {
                     d.target = 0.0;
                 }
@@ -181,27 +298,146 @@ impl Engine {
         }
     }
 
+    /// Queue the hits of the step the sequencer just reached, and move it along.
+    fn tick(&mut self) {
+        let Some(seq) = &mut self.seq else { return };
+        let len = seq.pat.steps.len();
+        if len == 0 {
+            return;
+        }
+        let step = (seq.pos as usize % len) as u32;
+        if seq.last != Some(step) {
+            seq.last = Some(step);
+            self.playhead.store(step, Ordering::Relaxed);
+            let step_s = 60.0 / (seq.pat.bpm as f32 * seq.pat.steps_per_beat as f32);
+            let swing = if step % 2 == 1 { seq.pat.swing } else { 0.0 };
+            let base = self.clock + (swing * step_s * self.sr) as u64;
+            for h in &seq.pat.steps[step as usize] {
+                self.pending.push(Trigger {
+                    at: base + (h.offset_ms * self.sr / 1000.0) as u64,
+                    midi: h.midi,
+                    vel: h.vel,
+                    inst: Some(h.inst),
+                });
+            }
+        }
+        seq.pos += seq.pat.bpm as f64 * seq.pat.steps_per_beat as f64 / 60.0 / self.sr as f64;
+        if seq.pos >= len as f64 {
+            seq.pos -= len as f64;
+        }
+    }
+
+    fn start(&mut self, t: Trigger) {
+        let freq = crate::theory::midi_freq(t.midi as f32);
+        let recent = self.ms(40.0) as u32;
+        // Newer notes mute older ones the way a player's hand would.
+        let mute = |vs: &mut Vec<Voice>, inst: Inst, older_than: u32| {
+            vs.iter_mut()
+                .filter(|v| v.inst == Some(inst) && v.age >= older_than)
+                .for_each(|v| v.muted = true)
+        };
+        let (src, gain) = match t.inst {
+            None => (
+                Src::Pluck(Pluck::new(
+                    self.sr,
+                    freq,
+                    t.vel,
+                    0.35 + 0.5 * t.vel,
+                    &mut self.seed,
+                )),
+                0.35,
+            ),
+            Some(Inst::Bass) => {
+                mute(&mut self.voices, Inst::Bass, 0);
+                (
+                    Src::Pluck(Pluck::new(self.sr, freq, t.vel, 0.2, &mut self.seed)),
+                    0.75,
+                )
+            }
+            Some(Inst::Guitar) => {
+                mute(&mut self.voices, Inst::Guitar, recent);
+                (
+                    Src::Pluck(Pluck::new(
+                        self.sr,
+                        freq,
+                        t.vel,
+                        0.25 + 0.35 * t.vel,
+                        &mut self.seed,
+                    )),
+                    0.5,
+                )
+            }
+            Some(Inst::Arp) => (
+                Src::Pluck(Pluck::new(self.sr, freq, t.vel, 0.5, &mut self.seed)),
+                0.7,
+            ),
+            Some(drum) => {
+                if drum == Inst::Hat {
+                    mute(&mut self.voices, Inst::OpenHat, 0);
+                }
+                let level = match drum {
+                    Inst::Kick => 0.95,
+                    Inst::Snare => 0.7,
+                    Inst::Hat | Inst::OpenHat => 0.3,
+                    Inst::Rim => 0.45,
+                    _ => 0.35,
+                };
+                let Some(i) = drum_index(drum) else { return };
+                (Src::Sample { drum: i, pos: 0.0 }, level * t.vel)
+            }
+        };
+        if self.voices.len() >= Self::MAX_VOICES {
+            self.voices.remove(0);
+        }
+        self.voices.push(Voice {
+            src,
+            inst: t.inst,
+            gain,
+            env: 1.0,
+            muted: false,
+            age: 0,
+        });
+    }
+
     pub fn next(&mut self) -> f32 {
+        self.tick();
         if !self.pending.is_empty() {
             let now = self.clock;
             let mut i = 0;
             while i < self.pending.len() {
-                if self.pending[i].0 <= now {
-                    let (_, midi, vel) = self.pending.swap_remove(i);
-                    if self.voices.len() >= Self::MAX_VOICES {
-                        self.voices.remove(0);
-                    }
-                    let freq = crate::theory::midi_freq(midi as f32);
-                    self.voices
-                        .push(Pluck::new(self.sr, freq, vel, &mut self.seed));
+                if self.pending[i].at <= now {
+                    let t = self.pending.swap_remove(i);
+                    self.start(t);
                 } else {
                     i += 1;
                 }
             }
         }
         let max_age = (self.sr * 3.5) as u32;
-        self.voices.retain(|v| v.age < max_age);
-        let mut v: f32 = self.voices.iter_mut().map(Pluck::next).sum::<f32>() * 0.35;
+        let step = KIT_RATE / self.sr;
+        let (kit, coef) = (&self.kit, self.mute_coef);
+        let mut v = 0.0;
+        self.voices.retain_mut(|voice| {
+            let raw = match &mut voice.src {
+                Src::Pluck(p) => p.next(),
+                Src::Sample { drum, pos } => {
+                    let s = &kit[*drum];
+                    let i = *pos as usize;
+                    if i + 1 >= s.len() {
+                        return false;
+                    }
+                    let f = *pos - i as f32;
+                    *pos += step;
+                    s[i] + (s[i + 1] - s[i]) * f
+                }
+            };
+            if voice.muted {
+                voice.env *= coef;
+            }
+            voice.age += 1;
+            v += raw * voice.gain * voice.env;
+            voice.age < max_age && voice.env > 1e-3
+        });
         if let Some(d) = &mut self.drone {
             v += d.next(self.sr);
             if d.target == 0.0 && d.amp < 1e-4 {
@@ -215,13 +451,16 @@ impl Engine {
 
 #[cfg(feature = "audio")]
 mod backend {
-    use super::{Cmd, Engine};
+    use super::{Cmd, Engine, NO_JAM};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Arc;
 
     pub struct Audio {
         tx: Sender<Cmd>,
+        playhead: Arc<AtomicU32>,
         _stream: cpal::Stream,
     }
 
@@ -233,6 +472,7 @@ mod backend {
             let config = supported.config();
             let (tx, rx) = channel();
             let engine = Engine::new(config.sample_rate as f32);
+            let playhead = engine.playhead();
             let channels = config.channels as usize;
             let stream = match supported.sample_format() {
                 SampleFormat::F32 => build::<f32>(&device, config, channels, engine, rx),
@@ -244,12 +484,18 @@ mod backend {
             stream.play().ok()?;
             Some(Audio {
                 tx,
+                playhead,
                 _stream: stream,
             })
         }
 
         pub fn send(&self, cmd: Cmd) {
             let _ = self.tx.send(cmd);
+        }
+
+        /// The jam's current loop step, or `None` when no jam is playing.
+        pub fn jam_step(&self) -> Option<u32> {
+            Some(self.playhead.load(Ordering::Relaxed)).filter(|&s| s != NO_JAM)
         }
     }
 
@@ -292,6 +538,10 @@ mod backend {
         }
 
         pub fn send(&self, _: Cmd) {}
+
+        pub fn jam_step(&self) -> Option<u32> {
+            None
+        }
     }
 }
 
@@ -348,5 +598,45 @@ mod tests {
         let s: Vec<f32> = (0..44_100 * 4).map(|_| e.next()).collect();
         assert!(s.iter().all(|v| v.abs() <= 1.0));
         assert!(e.voices.is_empty());
+    }
+
+    #[test]
+    fn drum_kit_is_embedded() {
+        for (d, s) in Inst::DRUMS.iter().zip(kit()) {
+            assert!(s.len() > KIT_RATE as usize / 20, "{d:?} too short");
+            let peak = s.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!((peak - 1.0).abs() < 1e-3, "{d:?} not normalised");
+        }
+    }
+
+    #[test]
+    fn jam_loops_and_stops() {
+        use crate::jam;
+        let sr = 48_000.0;
+        let mut e = Engine::new(sr);
+        let s = crate::theory::scale("dorian").unwrap();
+        let v = jam::vamp(s);
+        let mix = jam::Mix {
+            drums: true,
+            bass: true,
+            guitar: true,
+        };
+        let key = crate::theory::Note::parse("D").unwrap();
+        e.handle(Cmd::Jam(Some(jam::pattern(&v, key, 120, mix))));
+        // Two seconds at 120 bpm = 4 beats = 16 steps.
+        let out: Vec<f32> = (0..2 * sr as usize).map(|_| e.next()).collect();
+        assert!(out.iter().all(|x| x.abs() <= 1.0));
+        let rms = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
+        assert!(rms > 0.02, "jam too quiet: {rms}");
+        let step = e.playhead.load(Ordering::Relaxed);
+        assert!((15..=16).contains(&step), "playhead at {step}");
+        e.handle(Cmd::Stop);
+        assert!(e.seq.is_some(), "Stop leaves the jam running");
+        e.handle(Cmd::Jam(None));
+        for _ in 0..sr as usize / 10 {
+            e.next();
+        }
+        assert!(e.voices.is_empty());
+        assert_eq!(e.playhead.load(Ordering::Relaxed), NO_JAM);
     }
 }

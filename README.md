@@ -2,15 +2,17 @@
 
 **Learn the guitar modes on the whole fretboard, with sound.**
 
-Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian, Locrian, and the scales around them: pentatonics, the Egyptian scale, blues, harmonic and melodic minor, Phrygian dominant, double harmonic, whole tone, diminished... All of them on all 24 frets, in six tunings, with synthesised guitar sound, lessons and exercises.
+Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian, Locrian, and the scales around them: pentatonics, the Egyptian scale, blues, harmonic and melodic minor, Phrygian dominant, double harmonic, whole tone, diminished... All of them on all 24 frets, in six tunings, with synthesised guitar sound, lessons and exercises, and a backing band to jam with that hears what you play.
 
-One native binary written in Rust: a graphical app, the same app in the terminal, and command-line tools. No samples, no runtime, no internet.
+One native binary written in Rust: a graphical app, the same app in the terminal, and command-line tools. No runtime, no internet: the guitars are synthesised, and the drum kit is six one-shots generated once with ElevenLabs and embedded in the binary.
 
 ![The fretboard tab: D Dorian across 24 frets](docs/screenshots/fretboard.png)
 
 | Compare: can Egyptian be played over Phrygian? | Lessons |
 | --- | --- |
 | ![Compare tab](docs/screenshots/compare.png) | ![Learn tab](docs/screenshots/learn.png) |
+
+![The Jam tab: a funk band plays D Dorian's Dm7 to G7; the chord tones are ringed on the neck](docs/screenshots/jam.png)
 
 It also works in a terminal (`fretmodes tui`) and as a command-line tool:
 
@@ -41,6 +43,21 @@ In a terminal the root is red, the colour notes (here the b7, F) are yellow, and
 | **2 Fretboard** | Any scale on any root across the whole neck. Show note names or degrees, step through the fingering positions (3 notes per string, or 2 for pentatonics), play the scale or the tonic chord, or run a drone on the root. Click a fret to hear it. A circular diagram of the 12 notes shows the scale's interval pattern: modes of the same scale are rotations of the same pattern. |
 | **3 Compare** | Pick a melody scale (say *Egyptian*) and see over which scales it fits from the same root: whether it clashes, whether it carries the mode's colour note, which notes to add, and which other starting notes work. The fretboard overlay shows shared notes, clashes and missing notes. |
 | **4 Exercises** | Ear training (name the mode over a drone), colour notes, parent keys, naming a formula, and a fretboard hunt ("find the b6 of E Aeolian on the D string"). Three levels, with score and streak. |
+| **5 Jam** | A backing band (drums, bass, guitar) plays the progression that makes the mode sound like itself: Dorian's i7–IV7 as funk, Mixolydian's I–bVII–IV as rock, Lydian's I–II as a dreamy ballad, Phrygian's i–bII–bIII–bII in half-time, the 12-bar blues as a shuffle. The neck rings the current chord's tones in time with the beat, so you see where to land. Turn on **Listen to me** and play your guitar into the microphone: each note you play lights up on the neck, with a tuner and a score (notes in the scale, chord tones landed, colour notes). |
+
+## Jam over a mode
+
+A mode only sounds like a mode over its own harmony: play D Dorian over a C major backing and it sounds like C major. The Jam tab, `j` in the terminal app, and `fretmodes jam` all give each scale its signature chords, computed by stacking thirds on the scale, never typed by hand:
+
+```
+$ fretmodes jam mixolydian -r G
+G Mixolydian over a rock groove at 116 bpm: G7 | Fmaj7 | Cmaj7 | G7
+Press Enter to stop.
+
+  G7     I7        ●···   land on G B D F
+```
+
+Pentatonics have no chords of their own, so they borrow those of a mode they fit (Egyptian gets Mixolydian's). `--wav file` renders the backing track instead of playing it, to practise with anywhere; `--mute bass` leaves the bass line to you.
 
 ## The questions this answers
 
@@ -89,9 +106,9 @@ Both the window and the sound are Cargo features, on by default:
 
 | Build | Size (macOS, arm64) |
 | --- | --- |
-| `cargo build --release` (window + terminal + sound) | ~4.5 MB |
-| `cargo build --release --no-default-features --features audio` (terminal + sound) | ~0.75 MB |
-| `cargo build --release --no-default-features` (terminal, silent) | ~0.6 MB |
+| `cargo build --release` (window + terminal + sound) | ~5.0 MB |
+| `cargo build --release --no-default-features --features audio` (terminal + sound) | ~1.0 MB |
+| `cargo build --release --no-default-features` (terminal, silent; `jam --wav` still works) | ~0.9 MB |
 
 ## Usage
 
@@ -101,6 +118,7 @@ fretmodes tui                  the same app in the terminal
 fretmodes show <scale> [opts]  print a scale on the fretboard
 fretmodes fit <scale> [opts]   over which scales/modes can <scale> be played?
 fretmodes play <scale> [opts]  hear a scale over a drone
+fretmodes jam <scale> [opts]   jam over a backing band in that scale
 fretmodes list                 list every scale
 fretmodes tunings              list tunings
 fretmodes lessons [N]          print the lessons
@@ -110,16 +128,22 @@ fretmodes lessons [N]          print the lessons
   -f, --frets <n>        frets to show (default 24)
   -p, --position <n>     only fingering position n
   -d, --degrees          label by degree (1 b3 5) instead of note name
+      --bpm <n>          tempo for play and jam
+      --groove <id>      jam feel: pop, funk, rock, halftime, dream, shuffle
+      --wav <file>       jam: write the backing track to a WAV file
+      --mute <parts>     jam: leave out drums, bass and/or guitar
 ```
 
-In the terminal version, press `?` for all keys. The main ones on the fretboard are `r` for root, `s` for scale, `p` for position, `a` to play the scale, `c` for the chord, `d` for the drone and `l` to toggle note names and degrees.
+In the terminal version, press `?` for all keys. The main ones on the fretboard are `r` for root, `s` for scale, `p` for position, `a` to play the scale, `c` for the chord, `d` for the drone, `j` to start the band and `l` to toggle note names and degrees.
 
 The lessons are also available as a document: [docs/THEORY.md](docs/THEORY.md).
 
 ## How it works
 
 - `src/theory.rs` derives spelling, chords, parent keys and "does X fit over Y" from each scale's degree formula (`1 2 b3 4 5 6 b7`), so adding a scale is one line.
-- `src/audio.rs` synthesises sound with a Karplus-Strong plucked string (with allpass fine-tuning; a test keeps every note within 5 cents) plus a sine drone, played through [cpal](https://github.com/RustAudio/cpal).
+- `src/audio.rs` synthesises sound with a Karplus-Strong plucked string (with allpass fine-tuning; a test keeps every note within 5 cents) plus a sine drone, played through [cpal](https://github.com/RustAudio/cpal). It also runs the Jam band: a step sequencer in the audio thread (sample-accurate, swing, a playhead the UI reads to light the chords), drum one-shots from `assets/drums`, and voices that mute each other the way a player's hand would (a new bass note stops the last one, a closed hi-hat chokes an open one).
+- `src/jam.rs` turns a scale into a backing track: its signature progression (chords stacked in thirds on the scale's degrees), a groove written as one character per step (`x.x.x.x.` for the hats, `D...D.U.` for the strums), and the bass line walking to the next chord.
+- `src/listen.rs` hears the player: YIN pitch detection on the microphone or a guitar interface, from the low B of a 7-string up. A test plucks every string with the synth and checks it is heard within 10 cents.
 - `src/lessons.rs` holds the lessons in a small Markdown subset. The app renders them, and `fretmodes lessons --markdown` writes `docs/THEORY.md`. A test fails if the two drift apart.
 - `src/player.rs` builds the note sequences behind every "play" action, shared by both front ends.
 - `src/gui.rs` is the window, built with [egui](https://github.com/emilk/egui); it draws the neck itself (fret spacing between real and even, so fret 24 stays clickable). `src/tui.rs` is the terminal version, built with [ratatui](https://ratatui.rs).
@@ -129,11 +153,13 @@ The lessons are also available as a document: [docs/THEORY.md](docs/THEORY.md).
 Ideas are welcome: more scales, more tunings, new exercise types, translations. Run `cargo test` before sending a PR.
 
 Debug builds can save a screenshot and quit, which is how `docs/screenshots` is made:
-`FRETMODES_TAB=compare FRETMODES_SHOT=out.ppm cargo run` (`FRETMODES_THEME=light` and `FRETMODES_POS=<n>` are also read). If you change a lesson, regenerate the docs:
+`FRETMODES_TAB=compare FRETMODES_SHOT=out.ppm cargo run` (`FRETMODES_THEME=light`, `FRETMODES_POS=<n>` and `FRETMODES_JAM=1`, which starts the band, are also read). If you change a lesson, regenerate the docs:
 
 ```sh
 cargo run -- lessons --markdown > docs/THEORY.md
 ```
+
+The drum kit in `assets/drums` (raw 16-bit mono at 32 kHz) is made by `scripts/drum-kit.py` with the ElevenLabs sound-effects API: it generates eight takes of each drum, keeps the one with a single clean attack and the right decay, and shapes its envelope. It needs `ffmpeg` and `ELEVENLABS_API_KEY`; each take costs a few credits.
 
 ## License
 

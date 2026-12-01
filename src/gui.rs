@@ -7,7 +7,9 @@ use eframe::egui::{
 
 use crate::audio::{self, Audio, Cmd};
 use crate::fretboard::{self, Board, Kind, Labels, TUNINGS};
+use crate::jam::{self, Mix, Vamp, GROOVES};
 use crate::lessons::LESSONS;
+use crate::listen::{Heard, Mic};
 use crate::player;
 use crate::quiz::{self, Level, Question, Rng};
 use crate::theory::{self, chord_suffix, fit, Note, Scale, ROOTS, SCALES};
@@ -18,6 +20,8 @@ const TONE: Color32 = Color32::from_rgb(61, 183, 196);
 const COMMON: Color32 = Color32::from_rgb(70, 167, 88);
 const ONLY_A: Color32 = Color32::from_rgb(214, 64, 159);
 const ONLY_B: Color32 = Color32::from_rgb(62, 99, 221);
+/// Notes the player plays into the microphone.
+const YOU: Color32 = Color32::from_rgb(140, 230, 255);
 const WOOD: Color32 = Color32::from_rgb(58, 40, 30);
 const WOOD_EDGE: Color32 = Color32::from_rgb(38, 26, 20);
 const FRET: Color32 = Color32::from_rgb(190, 190, 198);
@@ -41,6 +45,26 @@ enum Tab {
     Fretboard,
     Compare,
     Exercises,
+    Jam,
+}
+
+/// What the running jam was built from; a change means the band gets a new pattern.
+#[derive(Clone, Copy, PartialEq)]
+struct JamKey {
+    root: usize,
+    scale: usize,
+    groove: Option<usize>,
+    bpm: u32,
+    mix: [bool; 3],
+}
+
+/// What the player has played since listening started.
+#[derive(Default)]
+struct Tally {
+    notes: u32,
+    in_scale: u32,
+    chord: u32,
+    colour: u32,
 }
 
 struct Flash {
@@ -74,6 +98,21 @@ struct App {
     score: (u32, u32),
     streak: u32,
     rng: Rng,
+    jam_on: bool,
+    jam_bpm: u32,
+    /// Feel chosen by hand; `None` follows the scale.
+    jam_groove: Option<usize>,
+    jam_mix: [bool; 3],
+    jam_sent: Option<JamKey>,
+    /// Groove the tempo was last reset for.
+    jam_tempo_for: &'static str,
+    mic: Option<Mic>,
+    /// Listening was asked for but no input device could be opened.
+    mic_missing: bool,
+    heard: Option<Heard>,
+    /// Recent notes and when they started, for the fading trail on the neck.
+    trail: Vec<(u8, f64)>,
+    tally: Tally,
     #[cfg(debug_assertions)]
     frames: u32,
 }
@@ -95,13 +134,14 @@ impl App {
             Some("learn") => Tab::Learn,
             Some("compare") => Tab::Compare,
             Some("exercises") => Tab::Exercises,
+            Some("jam") => Tab::Jam,
             _ => Tab::Fretboard,
         };
         let position = std::env::var("FRETMODES_POS")
             .ok()
             .filter(|_| cfg!(debug_assertions))
             .and_then(|p| p.parse().ok());
-        App {
+        let mut app = App {
             tab,
             audio: Audio::new(),
             root: 2,
@@ -127,9 +167,25 @@ impl App {
             score: (0, 0),
             streak: 0,
             rng,
+            jam_on: false,
+            jam_bpm: 96,
+            jam_groove: None,
+            jam_mix: [true; 3],
+            jam_sent: None,
+            jam_tempo_for: "",
+            mic: None,
+            mic_missing: false,
+            heard: None,
+            trail: Vec::new(),
+            tally: Tally::default(),
             #[cfg(debug_assertions)]
             frames: 0,
+        };
+        // Debug builds only: start with the band playing (for screenshots of the Jam tab).
+        if cfg!(debug_assertions) && std::env::var_os("FRETMODES_JAM").is_some() {
+            app.set_jam(true);
         }
+        app
     }
 
     fn root_note(&self) -> Note {
@@ -227,6 +283,141 @@ impl App {
             self.send(Cmd::Drone(None));
         }
     }
+
+    fn vamp(&self) -> Vamp {
+        let mut v = jam::vamp(&SCALES[self.scale]);
+        if let Some(g) = self.jam_groove {
+            v.groove = &GROOVES[g];
+        }
+        v
+    }
+
+    fn jam_key(&self) -> JamKey {
+        JamKey {
+            root: self.root,
+            scale: self.scale,
+            groove: self.jam_groove,
+            bpm: self.jam_bpm,
+            mix: self.jam_mix,
+        }
+    }
+
+    /// Keeps the band in step with the controls: called every frame, sends only on change.
+    fn sync_jam(&mut self) {
+        let groove = self.vamp().groove;
+        if self.jam_tempo_for != groove.id {
+            self.jam_tempo_for = groove.id;
+            self.jam_bpm = groove.bpm;
+        }
+        let key = self.jam_key();
+        if !self.jam_on || self.jam_sent == Some(key) {
+            return;
+        }
+        let [drums, bass, guitar] = self.jam_mix;
+        let mix = Mix {
+            drums,
+            bass,
+            guitar,
+        };
+        let pattern = jam::pattern(&self.vamp(), self.root_note(), self.jam_bpm, mix);
+        self.send(Cmd::Jam(Some(pattern)));
+        self.jam_sent = Some(key);
+    }
+
+    fn set_jam(&mut self, on: bool) {
+        self.jam_on = on;
+        if !on {
+            self.send(Cmd::Jam(None));
+            self.jam_sent = None;
+        }
+        self.sync_jam();
+    }
+
+    /// The chord being played (or the first one when the band is stopped) and the beat pulse.
+    fn jam_place(&self, v: &Vamp) -> (jam::Place, bool) {
+        match self.audio.as_ref().and_then(|a| a.jam_step()) {
+            Some(step) if self.jam_on => (v.locate(step), true),
+            _ => (v.locate(0), false),
+        }
+    }
+
+    fn set_listen(&mut self, on: bool) {
+        self.mic = if on { Mic::new() } else { None };
+        self.mic_missing = on && self.mic.is_none();
+        self.heard = None;
+        self.trail.clear();
+        self.tally = Tally::default();
+    }
+
+    /// Where a note stands against the scale and, while the band plays, the chord.
+    fn judge(&self, midi: u8) -> (String, Color32) {
+        let s = &SCALES[self.scale];
+        let root = self.root_note().pc();
+        let semis = (midi % 12 + 12 - root) % 12;
+        let degree = theory::offset_label(s, semis);
+        let v = self.vamp();
+        let chord = self
+            .jam_on
+            .then(|| v.chords[self.jam_place(&v).0.chord].clone());
+        match s.degree_index(semis) {
+            _ if chord
+                .as_ref()
+                .is_some_and(|c| c.pc_mask(root) & 1 << (midi % 12) != 0) =>
+            {
+                (
+                    format!(
+                        "{degree}: a tone of {}, landed!",
+                        chord.unwrap().name(self.root_note())
+                    ),
+                    COMMON,
+                )
+            }
+            Some(i) if s.is_color(i) => (format!("{degree}: the colour note"), COLOUR),
+            Some(_) => (format!("{degree}: in the scale"), TONE),
+            None => (format!("{degree}: outside {}", s.name), ROOT),
+        }
+    }
+
+    /// Read the input once a frame; count each new note once.
+    fn update_listen(&mut self, now: f64) {
+        let Some(mic) = &self.mic else { return };
+        let h = mic.heard();
+        if let Some(n) = h.filter(|n| self.heard.map(|o| o.midi) != Some(n.midi)) {
+            let (_, color) = self.judge(n.midi);
+            self.tally.notes += 1;
+            self.tally.in_scale += (color != ROOT) as u32;
+            self.tally.chord += (color == COMMON) as u32;
+            self.tally.colour += (color == COLOUR) as u32;
+            self.trail.push((n.midi, now));
+        }
+        self.trail.retain(|&(_, t)| now - t < 2.5);
+        self.heard = h;
+    }
+
+    /// Rings to draw on the neck for what the player played: the current note and a fading trail.
+    fn heard_rings(&self, now: f64) -> Vec<(u8, f32)> {
+        let mut rings: Vec<(u8, f32)> = self
+            .trail
+            .iter()
+            .map(|&(m, t)| (m, (1.0 - (now - t) as f32 / 2.5).max(0.0) * 0.6))
+            .collect();
+        if let Some(h) = self.heard {
+            rings.push((h.midi, 1.0));
+        }
+        rings
+    }
+
+    fn chord_highlight(&self, v: &Vamp) -> Option<Highlight> {
+        let (place, live) = self.jam_place(v);
+        Some(Highlight {
+            mask: v.chords[place.chord].pc_mask(self.root_note().pc()),
+            pulse: if live {
+                (1.0 - place.beat_frac).powi(2)
+            } else {
+                0.0
+            },
+        })
+    }
 }
 
 fn style(ctx: &egui::Context) {
@@ -322,9 +513,22 @@ impl Geometry {
     }
 }
 
+#[derive(Default)]
 struct BoardOpts {
     /// Ring drawn around a cell (e.g. the last answer in the hunt).
     mark: Option<(usize, u8)>,
+    /// Chord tones to bring forward; the other notes shrink back.
+    chord: Option<Highlight>,
+    /// Notes the player played (MIDI) and how strongly to ring them (0..1).
+    heard: Vec<(u8, f32)>,
+}
+
+#[derive(Clone, Copy)]
+struct Highlight {
+    /// Pitch classes of the chord.
+    mask: u16,
+    /// 1 on the beat, fading to 0 before the next one.
+    pulse: f32,
 }
 
 /// Draw a fretboard; returns the cell clicked this frame.
@@ -433,6 +637,24 @@ fn fretboard_ui(
                 painter.circle_filled(c, r * 0.5, base.gamma_multiply(0.55));
                 continue;
             }
+            let pc = (board.tuning.open[s] + f as u8) % 12;
+            let (r, base, glow) = match opts.chord {
+                // Colour notes stay large: they are what the player should still reach for.
+                Some(h) if h.mask & 1 << pc == 0 && m.kind == Kind::Color => {
+                    (r * 0.9, base.gamma_multiply(0.7), None)
+                }
+                Some(h) if h.mask & 1 << pc == 0 => (r * 0.8, base.gamma_multiply(0.45), None),
+                Some(h) => (r, base, Some(h.pulse)),
+                None => (r, base, None),
+            };
+            if let Some(p) = glow {
+                painter.circle_filled(c, r + 2.0 + 5.0 * p, base.gamma_multiply(0.18 + 0.3 * p));
+                painter.circle_stroke(
+                    c,
+                    r + 2.5,
+                    Stroke::new(2.0, Color32::WHITE.gamma_multiply(0.35 + 0.65 * p)),
+                );
+            }
             let dark_text = matches!(m.kind, Kind::Color | Kind::Tone | Kind::Common);
             let label = if dark_text {
                 Color32::from_rgb(20, 20, 24)
@@ -457,6 +679,30 @@ fn fretboard_ui(
                 FontId::proportional(size),
                 label,
             );
+        }
+    }
+
+    // What the player is playing: a ring wherever that pitch sits on the neck.
+    for &(midi, alpha) in &opts.heard {
+        for s in 0..strings {
+            let open = board.tuning.open[s];
+            let Some(f) = midi.checked_sub(open).filter(|&f| f <= board.frets) else {
+                continue;
+            };
+            let c = Pos2::new(g.cell_x(f), g.string_y(s));
+            let color = if board.cells[s][f as usize].is_some() {
+                YOU
+            } else {
+                ROOT
+            };
+            painter.circle_stroke(
+                c,
+                r + 4.0,
+                Stroke::new(3.5 * alpha, color.gamma_multiply(alpha)),
+            );
+            if alpha >= 1.0 {
+                painter.circle_filled(c, r * 0.45, color);
+            }
         }
     }
 
@@ -566,6 +812,117 @@ fn shape_ui(ui: &mut egui::Ui, scale: &Scale, compare: Option<&Scale>) {
             },
         );
     }
+}
+
+/// One box per chord, as wide as its bars; the playing one is lit and fills up as it goes.
+fn progression_ui(
+    ui: &mut egui::Ui,
+    v: &Vamp,
+    key: Note,
+    place: jam::Place,
+    live: bool,
+    audio: Option<&Audio>,
+) {
+    let bars = v.bars() as f32;
+    let gap = 6.0;
+    let unit = ((ui.available_width() - gap * v.chords.len() as f32) / bars).clamp(40.0, 400.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (i, c) in v.chords.iter().enumerate() {
+            let size = Vec2::new(unit * c.bars as f32, 70.0);
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+            let p = ui.painter();
+            let now = i == place.chord;
+            let (fill, stroke) = if now {
+                (COLOUR.gamma_multiply(0.28), Stroke::new(2.0, COLOUR))
+            } else {
+                (
+                    ui.visuals().extreme_bg_color,
+                    Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+                )
+            };
+            p.rect_filled(rect, 8, fill);
+            p.rect_stroke(rect, 8, stroke, egui::StrokeKind::Inside);
+            if now && live {
+                let w = rect.width() * place.chord_frac;
+                let bar = Rect::from_min_size(
+                    rect.left_bottom() - Vec2::new(0.0, 5.0),
+                    Vec2::new(w, 5.0),
+                );
+                p.rect_filled(bar, 2, COLOUR);
+            }
+            let name_size = if unit < 70.0 { 16.0 } else { 22.0 };
+            p.text(
+                rect.center() - Vec2::new(0.0, 9.0),
+                Align2::CENTER_CENTER,
+                c.name(key),
+                FontId::proportional(name_size),
+                ui.visuals().strong_text_color(),
+            );
+            p.text(
+                rect.center() + Vec2::new(0.0, 15.0),
+                Align2::CENTER_CENTER,
+                c.numeral(),
+                FontId::proportional(12.0),
+                if now {
+                    COLOUR
+                } else {
+                    ui.visuals().weak_text_color()
+                },
+            );
+            if resp.on_hover_text("Click to hear the chord").clicked() {
+                if let Some(a) = audio {
+                    a.send(Cmd::Notes(audio::strum(&jam::voicing(key.pc(), c), 0)));
+                }
+            }
+        }
+    });
+}
+
+/// A needle from -50 to +50 cents: green when in tune.
+fn tuner(ui: &mut egui::Ui, cents: Option<f32>) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(260.0, 14.0), Sense::hover());
+    let p = ui.painter();
+    let weak = ui.visuals().weak_text_color();
+    p.hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, weak.gamma_multiply(0.6)),
+    );
+    p.vline(rect.center().x, rect.y_range(), Stroke::new(1.0, weak));
+    if let Some(c) = cents {
+        let x = rect.center().x + rect.width() / 2.0 * (c / 50.0).clamp(-1.0, 1.0);
+        let color = if c.abs() < 10.0 { COMMON } else { COLOUR };
+        p.circle_filled(Pos2::new(x, rect.center().y), 6.0, color);
+        p.text(
+            rect.right_center() + Vec2::new(8.0, 0.0),
+            Align2::LEFT_CENTER,
+            format!("{c:+.0} cents"),
+            FontId::proportional(12.0),
+            weak,
+        );
+    }
+}
+
+/// Four beats of the bar; the current one swells on the beat.
+fn beat_dots(ui: &mut egui::Ui, place: jam::Place, live: bool) {
+    ui.horizontal(|ui| {
+        for b in 0..4 {
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+            let now = live && b == place.beat;
+            let radius = if now {
+                7.0 + 4.0 * (1.0 - place.beat_frac).powi(2)
+            } else {
+                5.0
+            };
+            let color = match (now, b) {
+                (true, 0) => ROOT,
+                (true, _) => COLOUR,
+                _ => ui.visuals().weak_text_color().gamma_multiply(0.5),
+            };
+            ui.painter().circle_filled(r.center(), radius, color);
+        }
+    });
 }
 
 fn legend(ui: &mut egui::Ui, items: &[(Color32, &str)]) {
@@ -814,8 +1171,26 @@ impl App {
             self.labels,
             self.position,
         );
+        let chord = if self.jam_on {
+            self.chord_highlight(&self.vamp())
+        } else {
+            None
+        };
+        let heard = self.heard_rings(ui.input(|i| i.time));
         card(ui, |ui| {
-            fretboard_ui(ui, &board, self, BoardOpts { mark: None });
+            fretboard_ui(
+                ui,
+                &board,
+                self,
+                BoardOpts {
+                    chord,
+                    heard,
+                    ..Default::default()
+                },
+            );
+            if self.jam_on || self.mic.is_some() {
+                ui.ctx().request_repaint();
+            }
             ui.horizontal(|ui| {
                 legend(
                     ui,
@@ -842,6 +1217,210 @@ impl App {
                 });
             });
         });
+    }
+
+    fn jam_tab(&mut self, ui: &mut egui::Ui) {
+        let s = &SCALES[self.scale];
+        let root = self.root_note();
+        let v = self.vamp();
+        let auto = jam::vamp(s).groove;
+
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, "ROOT");
+                root_picker(ui, &mut self.root);
+                ui.add_space(12.0);
+                caption(ui, "SCALE");
+                scale_combo(ui, "jam_scale", &mut self.scale);
+            });
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, "FEEL");
+                let text = match self.jam_groove {
+                    None => format!("Auto: {}", auto.name),
+                    Some(g) => GROOVES[g].name.to_string(),
+                };
+                egui::ComboBox::from_id_salt("groove")
+                    .selected_text(text)
+                    .width(170.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut self.jam_groove,
+                            None,
+                            format!("Auto: {}", auto.name),
+                        );
+                        for (i, g) in GROOVES.iter().enumerate() {
+                            ui.selectable_value(&mut self.jam_groove, Some(i), g.name);
+                        }
+                    });
+                ui.add_space(8.0);
+                caption(ui, "TEMPO");
+                ui.add(egui::Slider::new(&mut self.jam_bpm, 50..=200).suffix(" bpm"));
+                ui.add_space(8.0);
+                caption(ui, "BAND");
+                for (on, label) in self.jam_mix.iter_mut().zip(["Drums", "Bass", "Guitar"]) {
+                    ui.toggle_value(on, label);
+                }
+                ui.add_space(8.0);
+                let mut listen = self.mic.is_some();
+                if ui
+                    .toggle_value(&mut listen, "🎤  Listen to me")
+                    .on_hover_text(
+                        "Play your guitar: the microphone hears each note and shows it on the neck. \
+                         Use headphones, or it hears the band too.",
+                    )
+                    .changed()
+                {
+                    self.set_listen(listen);
+                }
+            });
+        });
+        ui.add_space(4.0);
+
+        let (place, live) = self.jam_place(&v);
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let label = if self.jam_on {
+                    "⏹  Stop the band"
+                } else {
+                    "▶  Start the band"
+                };
+                let button = egui::Button::new(RichText::new(label).size(20.0).strong())
+                    .min_size(Vec2::new(220.0, 48.0))
+                    .fill(if self.jam_on {
+                        ROOT.gamma_multiply(0.55)
+                    } else {
+                        COMMON.gamma_multiply(0.55)
+                    });
+                let space = ui.input(|i| i.key_pressed(egui::Key::Space));
+                if ui.add(button).on_hover_text("Space").clicked() || space {
+                    self.set_jam(!self.jam_on);
+                }
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("{root} {}  ·  {}", s.name, v.groove.name))
+                            .size(22.0)
+                            .strong(),
+                    );
+                    let host = match v.host {
+                        Some(h) => format!(
+                            "{} has no chords of its own: the band plays {root} {}'s, which it fits.",
+                            s.name, h.name
+                        ),
+                        None if s.id.contains("blues") => {
+                            "The 12-bar blues: the form the blues scale was born over.".into()
+                        }
+                        None => "The progression that makes this mode sound like itself.".into(),
+                    };
+                    ui.label(RichText::new(host).weak());
+                });
+            });
+            ui.add_space(8.0);
+            progression_ui(ui, &v, root, place, live, self.audio.as_ref());
+            ui.add_space(4.0);
+            beat_dots(ui, place, live);
+            ui.add_space(4.0);
+            ui.label(RichText::new(jam::tip(s, &v, place.chord, root)).size(16.0));
+        });
+        ui.add_space(4.0);
+        if self.mic.is_some() || self.mic_missing {
+            self.listen_card(ui);
+            ui.add_space(4.0);
+        }
+
+        let board = fretboard::build(
+            s,
+            root,
+            self.tuning(),
+            self.frets,
+            self.labels,
+            self.position,
+        );
+        let chord = self.chord_highlight(&v);
+        let heard = self.heard_rings(ui.input(|i| i.time));
+        card(ui, |ui| {
+            fretboard_ui(
+                ui,
+                &board,
+                self,
+                BoardOpts {
+                    chord,
+                    heard,
+                    ..Default::default()
+                },
+            );
+            let mut items = vec![
+                (ROOT, "root"),
+                (COLOUR, "colour note"),
+                (TONE, "scale note"),
+                (Color32::WHITE, "ringed: in the chord, land here"),
+            ];
+            if self.mic.is_some() {
+                items.push((YOU, "what you play"));
+            }
+            legend(ui, &items);
+        });
+        if live {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn listen_card(&mut self, ui: &mut egui::Ui) {
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if self.mic_missing {
+                ui.label(
+                    RichText::new("🎤  No microphone or input device could be opened.").color(ROOT),
+                );
+                return;
+            }
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(110.0, 64.0), Sense::hover());
+                let (name, cents) = match self.heard {
+                    Some(h) => (ROOTS[h.midi as usize % 12].to_string(), Some(h.cents)),
+                    None => ("·".into(), None),
+                };
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    name,
+                    FontId::proportional(48.0),
+                    YOU,
+                );
+                ui.vertical(|ui| {
+                    match self.heard {
+                        Some(h) => {
+                            let (text, color) = self.judge(h.midi);
+                            ui.label(RichText::new(text).size(20.0).strong().color(color));
+                        }
+                        None => {
+                            ui.label(RichText::new("Listening… play a note.").size(20.0).weak());
+                        }
+                    }
+                    tuner(ui, cents);
+                    let t = &self.tally;
+                    let pct = |n: u32| (n * 100).checked_div(t.notes).unwrap_or(0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} notes  ·  {}% in the scale  ·  {} landed on chord tones  ·  {} colour notes",
+                            t.notes,
+                            pct(t.in_scale),
+                            t.chord,
+                            t.colour
+                        ))
+                        .weak(),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Reset score").clicked() {
+                        self.tally = Tally::default();
+                    }
+                });
+            });
+        });
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(30));
     }
 
     fn learn_tab(&mut self, ui: &mut egui::Ui) {
@@ -876,6 +1455,15 @@ impl App {
                         self.root = 0;
                         self.position = None;
                         self.tab = Tab::Fretboard;
+                    }
+                    if ui
+                        .button(RichText::new(format!("🎶  Jam in {}", s.name)).color(COLOUR))
+                        .clicked()
+                    {
+                        self.scale = theory::scale_index(s.id);
+                        self.root = 0;
+                        self.tab = Tab::Jam;
+                        self.set_jam(true);
                     }
                 });
             } else if (title.contains("Egyptian") || title.contains("over"))
@@ -1014,7 +1602,7 @@ impl App {
         ui.add_space(4.0);
         let board = fretboard::compare(a, b, root, self.tuning(), self.frets, self.labels);
         card(ui, |ui| {
-            fretboard_ui(ui, &board, self, BoardOpts { mark: None });
+            fretboard_ui(ui, &board, self, BoardOpts::default());
             legend(
                 ui,
                 &[
@@ -1168,7 +1756,15 @@ impl App {
                 };
                 let mark = self.hunt_pick;
                 card(ui, |ui| {
-                    if let Some(cell) = fretboard_ui(ui, &board, self, BoardOpts { mark }) {
+                    if let Some(cell) = fretboard_ui(
+                        ui,
+                        &board,
+                        self,
+                        BoardOpts {
+                            mark,
+                            ..Default::default()
+                        },
+                    ) {
                         if self.answered.is_none() {
                             let h = self.question.hunt.as_ref().unwrap();
                             let ok =
@@ -1398,6 +1994,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         #[cfg(debug_assertions)]
         dev_screenshot(ui.ctx(), &mut self.frames);
+        self.sync_jam();
+        self.update_listen(ui.input(|i| i.time));
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1408,6 +2006,7 @@ impl eframe::App for App {
                     (Tab::Fretboard, "🎸  Fretboard"),
                     (Tab::Compare, "⚖  Compare"),
                     (Tab::Exercises, "🎯  Exercises"),
+                    (Tab::Jam, "🎶  Jam"),
                 ] {
                     if ui
                         .add(egui::Button::selectable(
@@ -1439,6 +2038,7 @@ impl eframe::App for App {
                     if ui.button("⏹  Stop sound").clicked() {
                         self.send(Cmd::Stop);
                         self.drone = false;
+                        self.set_jam(false);
                     }
                 });
             });
@@ -1455,6 +2055,19 @@ impl eframe::App for App {
                 ui.separator();
                 caption(ui, "TEMPO");
                 ui.add(egui::Slider::new(&mut self.bpm, 40..=240).suffix(" bpm"));
+                if self.jam_on {
+                    let v = self.vamp();
+                    let (place, _) = self.jam_place(&v);
+                    ui.separator();
+                    let text = format!(
+                        "🎶 Band playing: {}  ({})",
+                        v.chords[place.chord].name(self.root_note()),
+                        v.groove.name
+                    );
+                    if ui.link(RichText::new(text).small().color(COLOUR)).clicked() {
+                        self.tab = Tab::Jam;
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     caption(ui, concat!("v", env!("CARGO_PKG_VERSION")));
                 });
@@ -1463,14 +2076,12 @@ impl eframe::App for App {
         match self.tab {
             Tab::Learn => self.learn_tab(ui),
             Tab::Exercises => self.exercises_tab(ui),
-            Tab::Fretboard | Tab::Compare => {
+            Tab::Fretboard | Tab::Compare | Tab::Jam => {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if self.tab == Tab::Fretboard {
-                            self.fretboard_tab(ui)
-                        } else {
-                            self.compare_tab(ui)
-                        }
+                    egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+                        Tab::Fretboard => self.fretboard_tab(ui),
+                        Tab::Compare => self.compare_tab(ui),
+                        _ => self.jam_tab(ui),
                     });
                 });
             }

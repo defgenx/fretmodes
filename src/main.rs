@@ -5,13 +5,17 @@ mod audio;
 mod fretboard;
 #[cfg(feature = "gui")]
 mod gui;
+mod jam;
 mod lessons;
+// Only the window listens to the player; the tests run in every build.
+#[cfg_attr(not(feature = "gui"), allow(dead_code, unused_imports))]
+mod listen;
 mod player;
 mod quiz;
 mod theory;
 mod tui;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 
 use fretboard::{Labels, TUNINGS};
@@ -26,6 +30,7 @@ USAGE
   fretmodes show <scale> [opts]  print a scale on the fretboard
   fretmodes fit <scale> [opts]   over which scales/modes can <scale> be played?
   fretmodes play <scale> [opts]  hear a scale
+  fretmodes jam <scale> [opts]   jam over a backing band in that scale
   fretmodes list                 list every scale
   fretmodes tunings              list tunings
   fretmodes lessons [N] [--markdown]
@@ -37,13 +42,19 @@ OPTIONS
   -f, --frets <n>        number of frets to show (default 24)
   -p, --position <n>     show only fingering position n (1-based)
   -d, --degrees          label notes by degree (1 b3 5...) instead of name
-      --bpm <n>          tempo for `play` (default 110)
+      --bpm <n>          tempo for `play` and `jam` (default 110; the groove's own for `jam`)
+      --groove <id>      feel for `jam`: pop, funk, rock, halftime, dream, shuffle
+      --wav <file>       `jam`: write the backing track to a WAV file instead of playing it
+      --loops <n>        `jam --wav`: times through the progression (default: about a minute)
+      --mute <parts>     `jam`: leave out drums, bass and/or guitar (e.g. --mute bass,guitar)
       --no-color         plain output (also honoured: NO_COLOR)
 
 EXAMPLES
   fretmodes show dorian -r D
   fretmodes show minor-pentatonic -r A -p 1 --degrees
   fretmodes fit egyptian -r C
+  fretmodes jam mixolydian -r G
+  fretmodes jam blues -r A --wav a-blues.wav
 ";
 
 struct Opts {
@@ -52,7 +63,11 @@ struct Opts {
     frets: u8,
     position: Option<usize>,
     labels: Labels,
-    bpm: u32,
+    bpm: Option<u32>,
+    groove: Option<&'static jam::Groove>,
+    wav: Option<String>,
+    loops: Option<u32>,
+    mute: Vec<String>,
     color: bool,
     markdown: bool,
     positional: Vec<String>,
@@ -65,7 +80,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         frets: 24,
         position: None,
         labels: Labels::Notes,
-        bpm: 110,
+        bpm: None,
+        groove: None,
+        wav: None,
+        loops: None,
+        mute: Vec::new(),
         color: std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
         markdown: false,
         positional: Vec::new(),
@@ -101,11 +120,38 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 )
             }
             "--bpm" => {
-                o.bpm = value(a)?
-                    .parse()
-                    .ok()
-                    .filter(|n| (30..=300).contains(n))
-                    .ok_or("--bpm must be 30-300")?
+                o.bpm = Some(
+                    value(a)?
+                        .parse()
+                        .ok()
+                        .filter(|n| (30..=300).contains(n))
+                        .ok_or("--bpm must be 30-300")?,
+                )
+            }
+            "--groove" => {
+                let v = value(a)?;
+                o.groove = Some(jam::GROOVES.iter().find(|g| g.id == v).ok_or(format!(
+                    "unknown groove '{v}' ({})",
+                    jam::GROOVES.iter().map(|g| g.id).collect::<Vec<_>>().join(", ")
+                ))?);
+            }
+            "--wav" => o.wav = Some(value(a)?),
+            "--mute" => {
+                for part in value(a)?.split(',') {
+                    if !["drums", "bass", "guitar"].contains(&part) {
+                        return Err(format!("--mute takes drums, bass, guitar (not '{part}')"));
+                    }
+                    o.mute.push(part.to_string());
+                }
+            }
+            "--loops" => {
+                o.loops = Some(
+                    value(a)?
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or("--loops must be 1-100")?,
+                )
             }
             "-d" | "--degrees" => o.labels = Labels::Degrees,
             "--no-color" => o.color = false,
@@ -229,7 +275,7 @@ fn play(o: &Opts) -> Result<(), String> {
     let mut down = m.clone();
     down.reverse();
     m.extend(down.into_iter().skip(1));
-    let step = 60_000 / o.bpm / 2;
+    let step = 60_000 / o.bpm.unwrap_or(110) / 2;
     println!("{} {}: {}", o.root, s.name, join(&s.spell(o.root)));
     a.send(audio::Cmd::Drone(Some(36 + o.root.pc())));
     a.send(audio::Cmd::Notes(audio::sequence(&m, step)));
@@ -239,6 +285,114 @@ fn play(o: &Opts) -> Result<(), String> {
     a.send(audio::Cmd::Drone(None));
     std::thread::sleep(std::time::Duration::from_millis(400));
     Ok(())
+}
+
+fn jam_cmd(o: &Opts) -> Result<(), String> {
+    let s = find_scale(o)?;
+    let mut v = jam::vamp(s);
+    if let Some(g) = o.groove {
+        v.groove = g;
+    }
+    let bpm = o.bpm.unwrap_or(v.groove.bpm);
+    let on = |part: &str| !o.mute.iter().any(|m| m == part);
+    let mix = jam::Mix {
+        drums: on("drums"),
+        bass: on("bass"),
+        guitar: on("guitar"),
+    };
+    let pattern = jam::pattern(&v, o.root, bpm, mix);
+    let chords: Vec<String> = v.chords.iter().map(|c| c.name(o.root)).collect();
+    println!(
+        "{} {} over a {} groove at {bpm} bpm: {}",
+        o.root,
+        s.name,
+        v.groove.name.to_lowercase(),
+        chords.join(" | ")
+    );
+    if let Some(h) = v.host {
+        println!(
+            "({} has no chords of its own: these are {} {}'s.)",
+            s.name, o.root, h.name
+        );
+    }
+    if let Some(path) = &o.wav {
+        let loop_s = v.steps() as f32 * 60.0 / (bpm * v.groove.steps_per_beat) as f32;
+        let loops = o.loops.unwrap_or((60.0 / loop_s).ceil().max(1.0) as u32);
+        let sr = 44_100;
+        let mut e = audio::Engine::new(sr as f32);
+        e.handle(audio::Cmd::Jam(Some(pattern)));
+        let n = (loops as f32 * loop_s * sr as f32) as usize;
+        let mut pcm: Vec<f32> = (0..n).map(|_| e.next()).collect();
+        // Stop on the downbeat after the last loop, then let it ring out.
+        e.handle(audio::Cmd::Jam(None));
+        pcm.extend((0..sr / 2).map(|_| e.next()));
+        std::fs::write(path, wav(&pcm, sr)).map_err(|err| format!("{path}: {err}"))?;
+        println!(
+            "wrote {path}: {loops} loops, {:.0} s",
+            pcm.len() as f32 / sr as f32
+        );
+        return Ok(());
+    }
+    let a = audio::Audio::new()
+        .ok_or("no audio output device (or built without the `audio` feature); try --wav")?;
+    a.send(audio::Cmd::Jam(Some(pattern)));
+    println!("Press Enter to stop.\n");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::stdin().read_line(&mut String::new());
+        let _ = tx.send(());
+    });
+    let width = chords.iter().map(|c| c.len()).max().unwrap_or(0);
+    while rx.try_recv().is_err() {
+        if let Some(step) = a.jam_step() {
+            let p = v.locate(step);
+            let c = &v.chords[p.chord];
+            let beats: String = (0..4)
+                .map(|b| if b == p.beat { '●' } else { '·' })
+                .collect();
+            let tones: Vec<String> = c
+                .tones
+                .iter()
+                .map(|&t| {
+                    let semis = (c.root_semis() + t) % 12;
+                    Note::from_root_index(((o.root.pc() + semis) % 12) as usize).to_string()
+                })
+                .collect();
+            print!(
+                "\r  {:<width$}  {:<9} {beats}   land on {:<14}",
+                c.name(o.root),
+                c.numeral(),
+                tones.join(" ")
+            );
+            let _ = std::io::stdout().flush();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    a.send(audio::Cmd::Jam(None));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    Ok(())
+}
+
+/// A 16-bit mono WAV file.
+fn wav(samples: &[f32], sr: u32) -> Vec<u8> {
+    let data = samples.len() as u32 * 2;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend(b"RIFF");
+    out.extend((36 + data).to_le_bytes());
+    out.extend(b"WAVEfmt ");
+    out.extend(16u32.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(1u16.to_le_bytes());
+    out.extend(sr.to_le_bytes());
+    out.extend((sr * 2).to_le_bytes());
+    out.extend(2u16.to_le_bytes());
+    out.extend(16u16.to_le_bytes());
+    out.extend(b"data");
+    out.extend(data.to_le_bytes());
+    for s in samples {
+        out.extend(((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    out
 }
 
 fn list() {
@@ -304,6 +458,7 @@ fn main() -> ExitCode {
         Some("show") => show(&o),
         Some("fit") => fit_cmd(&o),
         Some("play") => play(&o),
+        Some("jam") => jam_cmd(&o),
         Some("list") => {
             list();
             Ok(())
