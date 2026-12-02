@@ -41,6 +41,16 @@ impl Inst {
     ];
 }
 
+/// The guitar a feel is played on (recorded instruments, in `audio::INSTRUMENTS` order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Patch {
+    Steel,
+    Nylon,
+    Clean,
+    Drive,
+    Jazz,
+}
+
 /// One note or drum hit of the loop.
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -59,6 +69,7 @@ pub struct Pattern {
     pub bpm: u32,
     /// Fraction of a step by which odd steps are delayed.
     pub swing: f32,
+    pub guitar: Patch,
 }
 
 /// A drum-and-comping feel. Every line has one character per step of a bar.
@@ -83,6 +94,7 @@ pub struct Groove {
     pub fill: &'static str,
     /// Hand percussion and cymbals particular to this feel.
     pub perc: &'static [(Inst, &'static str)],
+    pub guitar: Patch,
 }
 
 impl Groove {
@@ -119,6 +131,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "D...D.U...U.D.U.",
         fill: "....X.......xxXX",
         perc: &[(Inst::Clap, "....x.......x...")],
+        guitar: Patch::Steel,
     },
     Groove {
         id: "funk",
@@ -135,6 +148,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "..d.D..u..u.D..u",
         fill: "....X..g.g..XgXX",
         perc: &[(Inst::Shaker, "xgxgxgxgxgxgxgxg")],
+        guitar: Patch::Clean,
     },
     Groove {
         id: "rock",
@@ -151,6 +165,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "D.....D.....D.U.",
         fill: "....X.......XXXX",
         perc: &[(Inst::Tambourine, "....x.......x...")],
+        guitar: Patch::Drive,
     },
     Groove {
         id: "halftime",
@@ -167,6 +182,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "D..D..D...D.D...",
         fill: "........X...xxXX",
         perc: &[],
+        guitar: Patch::Drive,
     },
     Groove {
         id: "dream",
@@ -183,6 +199,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "a.a.a.a.a.a.a.a.",
         fill: "............x.xX",
         perc: &[],
+        guitar: Patch::Clean,
     },
     Groove {
         id: "shuffle",
@@ -199,6 +216,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "...D.....D..",
         fill: "...X.....xXX",
         perc: &[(Inst::Tambourine, "...x.....x..")],
+        guitar: Patch::Clean,
     },
     Groove {
         id: "swing",
@@ -215,6 +233,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "d....u......",
         fill: "......g..gXX",
         perc: &[(Inst::Ride, "x..x.xx..x.x")],
+        guitar: Patch::Jazz,
     },
     Groove {
         id: "bossa",
@@ -231,6 +250,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "d..u..d...u..d..",
         fill: "............x.xx",
         perc: &[(Inst::Shaker, "Xgxgxgxgxgxgxgxg")],
+        guitar: Patch::Nylon,
     },
     Groove {
         id: "bulgar",
@@ -247,6 +267,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "..D...D...D...D.",
         fill: "....X.......XXXX",
         perc: &[(Inst::Tambourine, "..x...x...x...x.")],
+        guitar: Patch::Steel,
     },
     Groove {
         id: "rumba",
@@ -263,6 +284,7 @@ pub static GROOVES: &[Groove] = &[
         comp: "D..uD.u.D..uD.u.",
         fill: "................",
         perc: &[(Inst::Clap, "....X..x....X.x.")],
+        guitar: Patch::Nylon,
     },
 ];
 
@@ -990,6 +1012,7 @@ pub fn pattern(v: &Vamp, key: Note, bpm: u32, mix: Mix) -> Pattern {
         steps_per_beat: g.steps_per_beat,
         bpm,
         swing: g.swing,
+        guitar: g.guitar,
     }
 }
 

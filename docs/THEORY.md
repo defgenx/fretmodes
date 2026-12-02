@@ -19,7 +19,7 @@ fretmodes teaches the guitar modes (Ionian, Dorian, Phrygian, Lydian, Mixolydian
 
 ## Sound
 
-Every sound is synthesised on the fly (a plucked-string model), so the program stays tiny. You can play the scale, its chord, any single note, and a **drone** on the root. Use the drone a lot: a mode only sounds like a mode when you can hear its root.
+The notes are real recorded guitars, built into the program. You can play the scale, its chord, any single note, and a **drone** on the root. Use the drone a lot: a mode only sounds like a mode when you can hear its root.
 
 `fretmodes` opens a window. `fretmodes tui` runs the same app in the terminal (press `?` there for the keys), and `fretmodes --help` lists the command-line tools.
 

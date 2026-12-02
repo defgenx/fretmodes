@@ -239,7 +239,7 @@ mod tests {
     use super::*;
     use crate::audio::{Cmd, Engine, NoteEvent};
 
-    /// Pluck a synthesised string and listen to it 100 ms in, as a microphone would.
+    /// Play a string through the engine and listen to it 100 ms in, as a microphone would.
     fn hear_pluck(midi: u8) -> Option<Heard> {
         let sr = 48_000.0;
         let mut e = Engine::new(sr);

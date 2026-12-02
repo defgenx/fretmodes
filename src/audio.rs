@@ -1,10 +1,10 @@
-//! Synthesised guitar sound: Karplus-Strong plucked strings, a sustained drone, and the
-//! backing band of the Jam tab (plucked bass and guitar over embedded drum one-shots).
+//! Sound: recorded guitar and bass notes (`assets/instruments`, see the README), a sustained
+//! drone, and the backing band of the Jam tab over embedded drum one-shots.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use crate::jam::{Inst, Pattern};
+use crate::jam::{Inst, Patch, Pattern};
 
 pub struct NoteEvent {
     pub midi: u8,
@@ -47,56 +47,136 @@ pub fn strum(midis: &[u8], at_ms: u32) -> Vec<NoteEvent> {
         .collect()
 }
 
-struct Pluck {
-    buf: Vec<f32>,
-    idx: usize,
-    gain: f32,
-    ap_c: f32,
-    ap_x1: f32,
-    ap_y1: f32,
+/// A recorded note and the keys it is stretched over.
+struct Zone {
+    lo: u8,
+    hi: u8,
+    /// Pitch of the recording, in fractional MIDI notes.
+    root: f32,
+    rate: f32,
+    pcm: Vec<f32>,
 }
 
-impl Pluck {
-    /// `bright` (0..1) is how much of the pick noise's treble survives the first pass.
-    fn new(sr: f32, freq: f32, velocity: f32, bright: f32, seed: &mut u32) -> Pluck {
-        // Loop delay = n samples - 0.5 (averaging with the *next* sample) + d (allpass) = sr/freq.
-        let period = sr / freq;
-        let n = ((period + 0.4).floor() as usize).max(2);
-        let d = period + 0.5 - n as f32;
-        let ap_c = (1.0 - d) / (1.0 + d);
-        let mut lp = 0.0;
-        let buf = (0..n)
-            .map(|_| {
-                *seed ^= *seed << 13;
-                *seed ^= *seed >> 17;
-                *seed ^= *seed << 5;
-                let noise = (*seed as f32 / u32::MAX as f32) * 2.0 - 1.0;
-                lp += bright * (noise - lp);
-                lp * velocity
-            })
-            .collect();
-        // Per-pass gain for a ~2 s decay to -60 dB whatever the pitch.
-        let gain = 10f32.powf(-3.0 / (freq * 2.2)).clamp(0.9, 0.9995);
-        Pluck {
-            buf,
-            idx: 0,
-            gain,
-            ap_c,
-            ap_x1: 0.0,
-            ap_y1: 0.0,
+/// Guitars and bass from FluidR3_GM (MIT, by Frank Wen), extracted by `scripts/instruments.py`.
+/// Same order as `jam::Patch`, then the bass.
+const INSTRUMENTS: [&[u8]; 6] = [
+    include_bytes!("../assets/instruments/steel.bin"),
+    include_bytes!("../assets/instruments/nylon.bin"),
+    include_bytes!("../assets/instruments/clean.bin"),
+    include_bytes!("../assets/instruments/drive.bin"),
+    include_bytes!("../assets/instruments/jazz.bin"),
+    include_bytes!("../assets/instruments/bass.bin"),
+];
+const BASS_PATCH: usize = 5;
+/// Evens out the guitars, which are each normalised to their own peak (`jam::Patch` order).
+const PATCH_GAIN: [f32; 5] = [1.0, 1.35, 1.35, 0.9, 1.6];
+
+fn instruments() -> &'static [Vec<Zone>] {
+    static CELL: std::sync::OnceLock<Vec<Vec<Zone>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| INSTRUMENTS.iter().map(|b| zones(b)).collect())
+}
+
+/// The format written by `scripts/instruments.py`.
+fn zones(b: &[u8]) -> Vec<Zone> {
+    let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let mut off = 4;
+    (0..u32_at(0))
+        .map(|_| {
+            let (lo, hi) = (b[off], b[off + 1]);
+            let root = f32::from_le_bytes(b[off + 2..off + 6].try_into().unwrap());
+            let rate = u32_at(off + 6) as f32;
+            let n = u32_at(off + 10) as usize;
+            off += 14;
+            let pcm = b[off..off + 2 * n]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&s| i16::from_le_bytes(s) as f32 / 32768.0)
+                .collect();
+            off += 2 * n;
+            Zone {
+                lo,
+                hi,
+                root,
+                rate,
+                pcm,
+            }
+        })
+        .collect()
+}
+
+/// The zone of an instrument that covers `midi`, or the nearest one.
+fn zone_for(patch: usize, midi: u8) -> &'static Zone {
+    let zs = &instruments()[patch];
+    zs.iter()
+        .find(|z| (z.lo..=z.hi).contains(&midi))
+        .unwrap_or_else(|| {
+            zs.iter()
+                .min_by_key(|z| (z.root - midi as f32).abs() as u32)
+                .expect("instrument has zones")
+        })
+}
+
+/// A small room: Freeverb's eight damped combs into four allpasses, mono.
+struct Room {
+    combs: Vec<(Vec<f32>, usize, f32)>,
+    alls: Vec<(Vec<f32>, usize)>,
+}
+
+impl Room {
+    fn new(sr: f32) -> Room {
+        let scale = sr / 44_100.0;
+        let len = |n: usize| ((n as f32 * scale) as usize).max(1);
+        Room {
+            combs: [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+                .iter()
+                .map(|&n| (vec![0.0; len(n)], 0, 0.0))
+                .collect(),
+            alls: [556, 441, 341, 225]
+                .iter()
+                .map(|&n| (vec![0.0; len(n)], 0))
+                .collect(),
         }
     }
 
-    fn next(&mut self) -> f32 {
-        let n = self.buf.len();
-        let out = self.buf[self.idx];
-        let avg = self.gain * 0.5 * (out + self.buf[(self.idx + 1) % n]);
-        let y = self.ap_c * avg + self.ap_x1 - self.ap_c * self.ap_y1;
-        self.ap_x1 = avg;
-        self.ap_y1 = y;
-        self.buf[self.idx] = y;
-        self.idx = (self.idx + 1) % n;
+    fn next(&mut self, x: f32) -> f32 {
+        const FEEDBACK: f32 = 0.8;
+        const DAMP: f32 = 0.3;
+        let mut out = 0.0;
+        for (buf, i, lp) in &mut self.combs {
+            let y = buf[*i];
+            *lp = y * (1.0 - DAMP) + *lp * DAMP;
+            buf[*i] = x + *lp * FEEDBACK;
+            *i = (*i + 1) % buf.len();
+            out += y;
+        }
+        for (buf, i) in &mut self.alls {
+            let b = buf[*i];
+            buf[*i] = out + b * 0.5;
+            out = b - out;
+            *i = (*i + 1) % buf.len();
+        }
         out
+    }
+}
+
+/// The mix: everything into a room, with headroom before the soft clipper.
+struct Fx {
+    room: Room,
+}
+
+impl Fx {
+    fn new(sr: f32) -> Fx {
+        Fx {
+            room: Room::new(sr),
+        }
+    }
+
+    /// Mix one sample of each bus: strings, bass, drums, and the reverb send.
+    fn next(&mut self, strings: f32, bass: f32, drums: f32, send: f32) -> f32 {
+        let wet = self.room.next(send * 0.03);
+        // The soft clipper should touch only the loudest peaks.
+        (0.6 * (strings + bass + drums) + 0.5 * wet).tanh()
     }
 }
 
@@ -137,8 +217,16 @@ fn drum_index(i: Inst) -> Option<usize> {
 }
 
 enum Src {
-    Pluck(Pluck),
-    Sample { drum: usize, pos: f32 },
+    /// A recorded note, played `step` samples of the recording per output sample.
+    Note {
+        zone: &'static Zone,
+        pos: f32,
+        step: f32,
+    },
+    Sample {
+        drum: usize,
+        pos: f32,
+    },
 }
 
 struct Voice {
@@ -179,8 +267,8 @@ pub struct Engine {
     seq: Option<Seq>,
     playhead: Arc<AtomicU32>,
     kit: Vec<Vec<f32>>,
+    fx: Fx,
     mute_coef: f32,
-    seed: u32,
 }
 
 struct Drone {
@@ -218,9 +306,9 @@ impl Engine {
             seq: None,
             playhead: Arc::new(AtomicU32::new(NO_JAM)),
             kit: kit(),
+            fx: Fx::new(sr),
             // A muted voice fades out in about 30 ms.
             mute_coef: (-1.0 / (0.004 * sr)).exp(),
-            seed: 0x9e37_79b9,
         }
     }
 
@@ -332,7 +420,6 @@ impl Engine {
     }
 
     fn start(&mut self, t: Trigger) {
-        let freq = crate::theory::midi_freq(t.midi as f32);
         let recent = self.ms(40.0) as u32;
         // Newer notes mute older ones the way a player's hand would.
         let mute = |vs: &mut Vec<Voice>, inst: Inst, older_than: u32| {
@@ -340,41 +427,28 @@ impl Engine {
                 .filter(|v| v.inst == Some(inst) && v.age >= older_than)
                 .for_each(|v| v.muted = true)
         };
+        let sr = self.sr;
+        let note = |patch: usize| {
+            let zone = zone_for(patch, t.midi);
+            let ratio = 2f32.powf((t.midi as f32 - zone.root) / 12.0);
+            Src::Note {
+                zone,
+                pos: 0.0,
+                step: ratio * zone.rate / sr,
+            }
+        };
+        let band_guitar = self.seq.as_ref().map_or(0, |s| s.pat.guitar as usize);
         let (src, gain) = match t.inst {
-            None => (
-                Src::Pluck(Pluck::new(
-                    self.sr,
-                    freq,
-                    t.vel,
-                    0.35 + 0.5 * t.vel,
-                    &mut self.seed,
-                )),
-                0.35,
-            ),
+            None => (note(Patch::Steel as usize), 0.55 * t.vel),
             Some(Inst::Bass) => {
                 mute(&mut self.voices, Inst::Bass, 0);
-                (
-                    Src::Pluck(Pluck::new(self.sr, freq, t.vel, 0.2, &mut self.seed)),
-                    0.75,
-                )
+                (note(BASS_PATCH), 0.55 * t.vel)
             }
             Some(Inst::Guitar) => {
                 mute(&mut self.voices, Inst::Guitar, recent);
-                (
-                    Src::Pluck(Pluck::new(
-                        self.sr,
-                        freq,
-                        t.vel,
-                        0.25 + 0.35 * t.vel,
-                        &mut self.seed,
-                    )),
-                    0.5,
-                )
+                (note(band_guitar), 0.42 * PATCH_GAIN[band_guitar] * t.vel)
             }
-            Some(Inst::Arp) => (
-                Src::Pluck(Pluck::new(self.sr, freq, t.vel, 0.5, &mut self.seed)),
-                0.7,
-            ),
+            Some(Inst::Arp) => (note(band_guitar), 0.6 * PATCH_GAIN[band_guitar] * t.vel),
             Some(drum) => {
                 if drum == Inst::Hat {
                     mute(&mut self.voices, Inst::OpenHat, 0);
@@ -421,13 +495,23 @@ impl Engine {
                 }
             }
         }
-        let max_age = (self.sr * 3.5) as u32;
+        // Past this a note is faded out rather than cut, so long low notes end cleanly.
+        let max_age = (self.sr * 4.0) as u32;
         let step = KIT_RATE / self.sr;
         let (kit, coef) = (&self.kit, self.mute_coef);
-        let mut v = 0.0;
+        let (mut strings, mut bass, mut drums, mut send) = (0.0, 0.0, 0.0, 0.0);
         self.voices.retain_mut(|voice| {
             let raw = match &mut voice.src {
-                Src::Pluck(p) => p.next(),
+                Src::Note { zone, pos, step } => {
+                    let s = &zone.pcm;
+                    let i = *pos as usize;
+                    if i + 1 >= s.len() {
+                        return false;
+                    }
+                    let f = *pos - i as f32;
+                    *pos += *step;
+                    s[i] + (s[i + 1] - s[i]) * f
+                }
                 Src::Sample { drum, pos } => {
                     let s = &kit[*drum];
                     let i = *pos as usize;
@@ -439,21 +523,37 @@ impl Engine {
                     s[i] + (s[i + 1] - s[i]) * f
                 }
             };
-            if voice.muted {
+            if voice.muted || voice.age >= max_age {
                 voice.env *= coef;
             }
             voice.age += 1;
-            v += raw * voice.gain * voice.env;
-            voice.age < max_age && voice.env > 1e-3
+            let x = raw * voice.gain * voice.env;
+            // How much of each instrument goes to the room.
+            let reverb = match voice.inst {
+                None | Some(Inst::Guitar) => 0.3,
+                Some(Inst::Arp) => 0.45,
+                Some(Inst::Bass) => 0.0,
+                Some(Inst::Kick) => 0.05,
+                Some(Inst::Snare | Inst::Clap | Inst::Rim) => 0.25,
+                Some(Inst::Crash) => 0.15,
+                Some(_) => 0.1,
+            };
+            match voice.inst {
+                None | Some(Inst::Guitar | Inst::Arp) => strings += x,
+                Some(Inst::Bass) => bass += x,
+                Some(_) => drums += x,
+            }
+            send += x * reverb;
+            voice.env > 1e-3
         });
         if let Some(d) = &mut self.drone {
-            v += d.next(self.sr);
+            drums += d.next(self.sr);
             if d.target == 0.0 && d.amp < 1e-4 {
                 self.drone = None;
             }
         }
         self.clock += 1;
-        v.tanh()
+        self.fx.next(strings, bass, drums, send)
     }
 }
 
@@ -660,7 +760,7 @@ mod tests {
     fn output_is_bounded_and_decays() {
         let mut e = Engine::new(44_100.0);
         e.handle(Cmd::Notes(strum(&[40, 45, 50, 55, 59, 64], 0)));
-        let s: Vec<f32> = (0..44_100 * 4).map(|_| e.next()).collect();
+        let s: Vec<f32> = (0..44_100 * 5).map(|_| e.next()).collect();
         assert!(s.iter().all(|v| v.abs() <= 1.0));
         assert!(e.voices.is_empty());
     }

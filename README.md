@@ -2,9 +2,9 @@
 
 **Learn the guitar modes on the whole fretboard, with sound.**
 
-Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian, Locrian, and the scales around them: pentatonics, the Egyptian scale, blues, harmonic and melodic minor and all their modes, Phrygian dominant, Ukrainian Dorian, bebop, Japanese and gamelan scales, Neapolitan, Hungarian, Persian, Verdi's enigmatic scale, whole tone, diminished, augmented: 49 scales. All of them on all 24 frets, in six tunings, with synthesised guitar sound, lessons and exercises, and a backing band to jam with that hears what you play.
+Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian, Locrian, and the scales around them: pentatonics, the Egyptian scale, blues, harmonic and melodic minor and all their modes, Phrygian dominant, Ukrainian Dorian, bebop, Japanese and gamelan scales, Neapolitan, Hungarian, Persian, Verdi's enigmatic scale, whole tone, diminished, augmented: 49 scales. All of them on all 24 frets, in six tunings, with recorded guitar sound, lessons and exercises, and a backing band to jam with that hears what you play.
 
-One native binary written in Rust: a graphical app, the same app in the terminal, and command-line tools. No runtime, no internet: the guitars are synthesised, and the drum kit is six one-shots generated once with ElevenLabs and embedded in the binary.
+One native binary written in Rust: a graphical app, the same app in the terminal, and command-line tools. No runtime, no internet: the guitars and the bass are recorded instruments from the FluidR3 SoundFont, and the drum kit is one-shots generated once with ElevenLabs, all embedded in the binary.
 
 ![The fretboard tab: D Dorian across 24 frets](docs/screenshots/fretboard.png)
 
@@ -156,11 +156,11 @@ The lessons are also available as a document: [docs/THEORY.md](docs/THEORY.md).
 ## How it works
 
 - `src/theory.rs` derives spelling, chords, parent keys and "does X fit over Y" from each scale's degree formula (`1 2 b3 4 5 6 b7`), so adding a scale is one line.
-- `src/audio.rs` synthesises sound with a Karplus-Strong plucked string (with allpass fine-tuning; a test keeps every note within 5 cents) plus a sine drone, played through [cpal](https://github.com/RustAudio/cpal). It also runs the Jam band: a step sequencer in the audio thread (sample-accurate, swing, a playhead the UI reads to light the chords), drum one-shots from `assets/drums`, and voices that mute each other the way a player's hand would (a new bass note stops the last one, a closed hi-hat chokes an open one).
+- `src/audio.rs` plays recorded notes from `assets/instruments`, each one resampled from the nearest recording (a test keeps every note within 5 cents), plus a sine drone, through a small room reverb and [cpal](https://github.com/RustAudio/cpal). It also runs the Jam band: a step sequencer in the audio thread (sample-accurate, swing, a playhead the UI reads to light the chords), drum one-shots from `assets/drums`, and voices that mute each other the way a player's hand would (a new bass note stops the last one, a closed hi-hat chokes an open one).
 - `src/jam.rs` turns a scale into a backing track: its signature progression (chords stacked in thirds on the scale's degrees), a groove written as one character per step (`x.x.x.x.` for the hats, `D...D.U.` for the strums), and the bass line walking to the next chord.
 - `src/licks.rs` holds the licks, makes random phrases, lays any phrase out as tablature in one hand position, and scores a phrase played back (longest common subsequence of pitch classes, so an octave off still counts).
 - `src/record.rs` writes WAV files and lines the recorded guitar up with the band.
-- `src/listen.rs` hears the player: YIN pitch detection on the microphone or a guitar interface, from the low B of a 7-string up. A test plucks every string with the synth and checks it is heard within 10 cents.
+- `src/listen.rs` hears the player: YIN pitch detection on the microphone or a guitar interface, from the low B of a 7-string up. A test plays every string through the engine and checks it is heard within 10 cents.
 - `src/lessons.rs` holds the lessons in a small Markdown subset. The app renders them, and `fretmodes lessons --markdown` writes `docs/THEORY.md`. A test fails if the two drift apart.
 - `src/player.rs` builds the note sequences behind every "play" action, shared by both front ends.
 - `src/gui.rs` is the window, built with [egui](https://github.com/emilk/egui); it draws the neck itself (fret spacing between real and even, so fret 24 stays clickable). `src/tui.rs` is the terminal version, built with [ratatui](https://ratatui.rs).
@@ -178,6 +178,8 @@ cargo run -- lessons --markdown > docs/THEORY.md
 
 The drum kit in `assets/drums` (raw 16-bit mono at 32 kHz: kick, snare, hi-hats, rim, crash, clap, shaker, tambourine, ride) is made by `scripts/drum-kit.py` with the ElevenLabs sound-effects API. To spend few credits, each prompt asks for several spaced hits and every hit is a candidate: the one with a single clean attack and the right decay is kept and its envelope shaped, and another take is generated only if no hit is good enough. Takes are cached, and a run stops before its estimated cost passes `DRUM_KIT_BUDGET` (600 credits by default). It needs `ffmpeg` and `ELEVENLABS_API_KEY`. The clap, shaker, tambourine and ride cost about 400 credits in all.
 
+The guitars and the bass in `assets/instruments` (steel-string, nylon, clean, overdriven and jazz guitar, finger bass; about 6 MB) are extracted by `scripts/instruments.py` from FluidR3_GM, by Frank Wen, found in Debian's `fluid-soundfont-gm` package. Each recorded note is rendered as a one-shot at 24 kHz with its loop unrolled and its envelope applied, and retuned to the pitch it actually sounds at. Each feel picks its guitar: steel for pop and klezmer, clean for funk, dream and shuffle, overdriven for rock and half-time, jazz for swing, nylon for bossa nova and rumba.
+
 ## License
 
-MIT
+MIT. The FluidR3_GM samples in `assets/instruments` are also under the MIT licence: © 2000–2002, 2008 Frank Wen and 2008 Toby Smithe (notice in `assets/instruments/LICENSE`).
