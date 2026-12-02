@@ -4,7 +4,7 @@
 //! Chords are computed from the scale (stacked thirds), never typed by hand, except the
 //! 12-bar blues, which is a form rather than a property of the scale.
 
-use crate::theory::{self, chord_suffix, fit, Degree, Note, Scale, MAJOR_MODES};
+use crate::theory::{self, chord_suffix, fit, Degree, Note, Scale, BRIGHTNESS, MAJOR_MODES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inst {
@@ -14,6 +14,10 @@ pub enum Inst {
     OpenHat,
     Rim,
     Crash,
+    Clap,
+    Shaker,
+    Tambourine,
+    Ride,
     Bass,
     /// A strummed chord note: a new strum mutes the previous one.
     Guitar,
@@ -22,13 +26,18 @@ pub enum Inst {
 }
 
 impl Inst {
-    pub const DRUMS: [Inst; 6] = [
+    /// Every sampled instrument, in the order of `audio::KIT_PCM`.
+    pub const DRUMS: [Inst; 10] = [
         Inst::Kick,
         Inst::Snare,
         Inst::Hat,
         Inst::OpenHat,
         Inst::Rim,
         Inst::Crash,
+        Inst::Clap,
+        Inst::Shaker,
+        Inst::Tambourine,
+        Inst::Ride,
     ];
 }
 
@@ -72,6 +81,8 @@ pub struct Groove {
     pub comp: &'static str,
     /// Snare line replacing `snare` on the last bar of the loop.
     pub fill: &'static str,
+    /// Hand percussion and cymbals particular to this feel.
+    pub perc: &'static [(Inst, &'static str)],
 }
 
 impl Groove {
@@ -79,14 +90,16 @@ impl Groove {
         self.steps_per_beat as usize * 4
     }
 
-    fn drum_lines(&self) -> [(Inst, &'static str); 5] {
-        [
+    fn drum_lines(&self) -> Vec<(Inst, &'static str)> {
+        let mut v = vec![
             (Inst::Kick, self.kick),
             (Inst::Snare, self.snare),
             (Inst::Hat, self.hat),
             (Inst::OpenHat, self.open_hat),
             (Inst::Rim, self.rim),
-        ]
+        ];
+        v.extend_from_slice(self.perc);
+        v
     }
 }
 
@@ -105,6 +118,7 @@ pub static GROOVES: &[Groove] = &[
         bass: "x.....x.x...5.>.",
         comp: "D...D.U...U.D.U.",
         fill: "....X.......xxXX",
+        perc: &[(Inst::Clap, "....x.......x...")],
     },
     Groove {
         id: "funk",
@@ -120,6 +134,7 @@ pub static GROOVES: &[Groove] = &[
         bass: "x..o..x.5.x..o.>",
         comp: "..d.D..u..u.D..u",
         fill: "....X..g.g..XgXX",
+        perc: &[(Inst::Shaker, "xgxgxgxgxgxgxgxg")],
     },
     Groove {
         id: "rock",
@@ -135,6 +150,7 @@ pub static GROOVES: &[Groove] = &[
         bass: "x.x.x.x.x.x.x.x>",
         comp: "D.....D.....D.U.",
         fill: "....X.......XXXX",
+        perc: &[(Inst::Tambourine, "....x.......x...")],
     },
     Groove {
         id: "halftime",
@@ -150,6 +166,7 @@ pub static GROOVES: &[Groove] = &[
         bass: "x..x..x...x.x...",
         comp: "D..D..D...D.D...",
         fill: "........X...xxXX",
+        perc: &[],
     },
     Groove {
         id: "dream",
@@ -165,6 +182,7 @@ pub static GROOVES: &[Groove] = &[
         bass: "x.........5.....",
         comp: "a.a.a.a.a.a.a.a.",
         fill: "............x.xX",
+        perc: &[],
     },
     Groove {
         id: "shuffle",
@@ -180,6 +198,7 @@ pub static GROOVES: &[Groove] = &[
         bass: "x.x5.56.67.6",
         comp: "...D.....D..",
         fill: "...X.....xXX",
+        perc: &[(Inst::Tambourine, "...x.....x..")],
     },
     Groove {
         id: "swing",
@@ -189,12 +208,13 @@ pub static GROOVES: &[Groove] = &[
         swing: 0.0,
         kick: "g..g..g..g..",
         snare: "......g....g",
-        hat: "x..x.xx..x.x",
+        hat: "...x.....x..",
         open_hat: "............",
-        rim: "...x.....x..",
+        rim: "............",
         bass: "x..3..5..>..",
         comp: "d....u......",
         fill: "......g..gXX",
+        perc: &[(Inst::Ride, "x..x.xx..x.x")],
     },
     Groove {
         id: "bossa",
@@ -204,12 +224,13 @@ pub static GROOVES: &[Groove] = &[
         swing: 0.0,
         kick: "x..gx..gx..gx..g",
         snare: "................",
-        hat: "x.x.x.x.x.x.x.x.",
+        hat: "................",
         open_hat: "................",
         rim: "x..x..x...x..x..",
         bass: "x.....5.x.....5.",
         comp: "d..u..d...u..d..",
         fill: "............x.xx",
+        perc: &[(Inst::Shaker, "Xgxgxgxgxgxgxgxg")],
     },
     Groove {
         id: "bulgar",
@@ -225,6 +246,23 @@ pub static GROOVES: &[Groove] = &[
         bass: "x..5..o.x..5..>.",
         comp: "..D...D...D...D.",
         fill: "....X.......XXXX",
+        perc: &[(Inst::Tambourine, "..x...x...x...x.")],
+    },
+    Groove {
+        id: "rumba",
+        name: "Flamenco rumba",
+        bpm: 112,
+        steps_per_beat: 4,
+        swing: 0.0,
+        kick: "x.......x.......",
+        snare: "................",
+        hat: "................",
+        open_hat: "................",
+        rim: "................",
+        bass: "x.....x.x.....5.",
+        comp: "D..uD.u.D..uD.u.",
+        fill: "................",
+        perc: &[(Inst::Clap, "....X..x....X.x.")],
     },
 ];
 
@@ -240,6 +278,8 @@ pub struct Chord {
     /// Semitones above the chord root: root, third, fifth, and the seventh when there is one.
     pub tones: Vec<u8>,
     pub bars: u32,
+    /// The scale to play over this chord when it is not the vamp's own (the mode journey).
+    pub scale: Option<&'static str>,
 }
 
 impl Chord {
@@ -338,6 +378,7 @@ fn diatonic(s: &Scale, idx: usize, bars: u32) -> Chord {
         degree: s.degrees()[idx],
         tones,
         bars,
+        scale: None,
     }
 }
 
@@ -365,6 +406,7 @@ fn tonic(s: &Scale) -> Chord {
         degree: Degree { num: 1, acc: 0 },
         tones,
         bars: 2,
+        scale: None,
     }
 }
 
@@ -427,9 +469,10 @@ fn groove_for(id: &str) -> &'static Groove {
     groove(match id {
         "ionian" | "major-pentatonic" | "yo" => "pop",
         "dorian" | "melodic-minor" => "funk",
-        "phrygian" | "locrian" | "phrygian-dominant" | "in-sen" | "double-harmonic"
-        | "hungarian-minor" | "harmonic-minor" | "iwato" | "locrian-sharp6" | "dorian-b2"
-        | "neapolitan-minor" | "persian" | "spanish-8" => "halftime",
+        "phrygian" | "locrian" | "in-sen" | "double-harmonic" | "hungarian-minor"
+        | "harmonic-minor" | "iwato" | "locrian-sharp6" | "dorian-b2" | "neapolitan-minor"
+        | "persian" => "halftime",
+        "phrygian-dominant" | "spanish-8" => "rumba",
         "lydian" | "lydian-dominant" | "whole-tone" | "hirajoshi" | "kumoi" | "pelog"
         | "lydian-augmented" | "lydian-sharp2" | "ionian-sharp5" | "enigmatic" | "prometheus"
         | "augmented" => "dream",
@@ -447,6 +490,7 @@ fn twelve_bar() -> Vec<Chord> {
         degree: Degree { num, acc: 0 },
         tones: vec![0, 4, 7, 10],
         bars: 1,
+        scale: None,
     };
     [1, 1, 1, 1, 4, 4, 1, 1, 5, 4, 1, 5]
         .into_iter()
@@ -506,6 +550,289 @@ pub fn vamp(s: &'static Scale) -> Vamp {
             host: None,
         },
     }
+}
+
+/// The mode journey: the seven modes on one root from brightest to darkest, four bars each,
+/// over each mode's own two-chord vamp, so each step lowers one note.
+pub fn journey() -> Vamp {
+    let chords = BRIGHTNESS
+        .iter()
+        .flat_map(|id| {
+            let m = theory::scale(id).unwrap();
+            let second = progression(id).unwrap()[1];
+            [0, second, 0, second].map(|d| Chord {
+                scale: Some(m.id),
+                ..diatonic(m, d, 1)
+            })
+        })
+        .collect();
+    Vamp {
+        chords,
+        groove: groove("pop"),
+        host: None,
+    }
+}
+
+/// What changes from one scale to the next on the same root: `"7 becomes b7"`.
+pub fn change(from: &Scale, to: &Scale) -> String {
+    let (a, b) = (from.degrees(), to.degrees());
+    let moved: Vec<String> = a
+        .iter()
+        .zip(&b)
+        .filter(|(x, y)| x != y)
+        .map(|(x, y)| format!("{x} becomes {y}"))
+        .collect();
+    moved.join(", ")
+}
+
+/// A jam chosen from a few words: "sad spanish, slow", "dreamy film in E".
+pub struct Recipe {
+    pub scale: &'static Scale,
+    pub root: Option<Note>,
+    pub groove: Option<&'static Groove>,
+    /// Multiplies the groove's tempo.
+    pub tempo: f32,
+    /// The words that were understood, and what each one chose.
+    pub reasons: Vec<String>,
+}
+
+/// Words and the scale each suggests. Several words can vote for the same scale.
+const MOODS: &[(&str, &str)] = &[
+    ("sad", "aeolian"),
+    ("melancholic", "aeolian"),
+    ("melancholy", "aeolian"),
+    ("lonely", "aeolian"),
+    ("rain", "aeolian"),
+    ("minor", "aeolian"),
+    ("cry", "aeolian"),
+    ("tears", "aeolian"),
+    ("happy", "ionian"),
+    ("joy", "ionian"),
+    ("bright", "ionian"),
+    ("sunny", "ionian"),
+    ("summer", "ionian"),
+    ("major", "ionian"),
+    ("pop", "ionian"),
+    ("love", "ionian"),
+    ("spanish", "phrygian-dominant"),
+    ("flamenco", "phrygian-dominant"),
+    ("andalusian", "phrygian-dominant"),
+    ("gypsy", "phrygian-dominant"),
+    ("rumba", "phrygian-dominant"),
+    ("celtic", "mixolydian"),
+    ("irish", "mixolydian"),
+    ("scottish", "mixolydian"),
+    ("folk", "mixolydian"),
+    ("medieval", "dorian"),
+    ("pirate", "dorian"),
+    ("dream", "lydian"),
+    ("dreamy", "lydian"),
+    ("film", "lydian"),
+    ("movie", "lydian"),
+    ("space", "lydian"),
+    ("floating", "lydian"),
+    ("magic", "lydian"),
+    ("fantasy", "lydian"),
+    ("wonder", "lydian"),
+    ("epic", "mixolydian-b6"),
+    ("heroic", "mixolydian-b6"),
+    ("hero", "mixolydian-b6"),
+    ("funk", "dorian"),
+    ("funky", "dorian"),
+    ("groovy", "dorian"),
+    ("soul", "dorian"),
+    ("santana", "dorian"),
+    ("hopeful", "dorian"),
+    ("lofi", "dorian"),
+    ("chill", "dorian"),
+    ("dark", "phrygian"),
+    ("metal", "phrygian"),
+    ("heavy", "phrygian"),
+    ("evil", "phrygian"),
+    ("doom", "locrian"),
+    ("horror", "locrian"),
+    ("scary", "locrian"),
+    ("creepy", "locrian"),
+    ("japanese", "hirajoshi"),
+    ("japan", "hirajoshi"),
+    ("zen", "hirajoshi"),
+    ("koto", "hirajoshi"),
+    ("samurai", "in-sen"),
+    ("temple", "iwato"),
+    ("jazz", "bebop-dominant"),
+    ("jazzy", "bebop-dominant"),
+    ("bebop", "bebop-dominant"),
+    ("swing", "bebop-dominant"),
+    ("noir", "harmonic-minor"),
+    ("blues", "blues"),
+    ("bluesy", "blues"),
+    ("delta", "blues"),
+    ("country", "major-pentatonic"),
+    ("bluegrass", "major-pentatonic"),
+    ("nashville", "major-pentatonic"),
+    ("rock", "minor-pentatonic"),
+    ("stadium", "minor-pentatonic"),
+    ("klezmer", "ukrainian-dorian"),
+    ("jewish", "ukrainian-dorian"),
+    ("balkan", "ukrainian-dorian"),
+    ("ukrainian", "ukrainian-dorian"),
+    ("romanian", "ukrainian-dorian"),
+    ("wedding", "ukrainian-dorian"),
+    ("arabic", "double-harmonic"),
+    ("arabian", "double-harmonic"),
+    ("desert", "double-harmonic"),
+    ("egypt", "double-harmonic"),
+    ("bazaar", "double-harmonic"),
+    ("exotic", "double-harmonic"),
+    ("indian", "double-harmonic"),
+    ("raga", "double-harmonic"),
+    ("classical", "harmonic-minor"),
+    ("baroque", "harmonic-minor"),
+    ("neoclassical", "harmonic-minor"),
+    ("tango", "harmonic-minor"),
+    ("mysterious", "whole-tone"),
+    ("mystery", "whole-tone"),
+    ("debussy", "whole-tone"),
+    ("mystic", "prometheus"),
+    ("weird", "enigmatic"),
+    ("strange", "enigmatic"),
+    ("alien", "enigmatic"),
+    ("bossa", "harmonic-major"),
+    ("brazil", "harmonic-major"),
+    ("brazilian", "harmonic-major"),
+    ("gamelan", "pelog"),
+    ("bali", "pelog"),
+    ("balinese", "pelog"),
+    ("java", "pelog"),
+    ("hungarian", "hungarian-minor"),
+    ("persian", "persian"),
+    ("iran", "persian"),
+];
+
+/// Mood words count once; the others (styles, places, instruments) twice, being more specific.
+const GENERIC: &[&str] = &[
+    "sad",
+    "melancholic",
+    "melancholy",
+    "lonely",
+    "rain",
+    "minor",
+    "cry",
+    "tears",
+    "happy",
+    "joy",
+    "bright",
+    "sunny",
+    "summer",
+    "major",
+    "love",
+    "dark",
+    "heavy",
+    "evil",
+    "chill",
+    "hopeful",
+    "dream",
+    "dreamy",
+    "floating",
+    "magic",
+    "wonder",
+    "epic",
+    "mysterious",
+    "mystery",
+    "weird",
+    "strange",
+    "exotic",
+];
+
+/// Words that pick the feel rather than the scale.
+const FEELS: &[(&str, &str)] = &[
+    ("funk", "funk"),
+    ("funky", "funk"),
+    ("rock", "rock"),
+    ("stadium", "rock"),
+    ("metal", "halftime"),
+    ("heavy", "halftime"),
+    ("ballad", "dream"),
+    ("dreamy", "dream"),
+    ("dream", "dream"),
+    ("blues", "shuffle"),
+    ("shuffle", "shuffle"),
+    ("jazz", "swing"),
+    ("swing", "swing"),
+    ("bebop", "swing"),
+    ("bossa", "bossa"),
+    ("brazil", "bossa"),
+    ("brazilian", "bossa"),
+    ("klezmer", "bulgar"),
+    ("balkan", "bulgar"),
+    ("wedding", "bulgar"),
+    ("flamenco", "rumba"),
+    ("rumba", "rumba"),
+    ("pop", "pop"),
+];
+
+const TEMPOS: &[(&str, f32)] = &[
+    ("slow", 0.75),
+    ("chill", 0.8),
+    ("lazy", 0.75),
+    ("calm", 0.8),
+    ("lofi", 0.75),
+    ("sad", 0.9),
+    ("fast", 1.25),
+    ("energetic", 1.2),
+    ("angry", 1.25),
+    ("upbeat", 1.15),
+    ("party", 1.15),
+    ("wild", 1.3),
+];
+
+pub fn from_words(text: &str) -> Option<Recipe> {
+    let text = text.to_lowercase();
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric() && c != '#')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut votes: Vec<(&str, u32, usize)> = Vec::new();
+    let mut reasons = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if let Some(&(_, id)) = MOODS.iter().find(|(k, _)| k == w) {
+            let weight = if GENERIC.contains(w) { 1 } else { 2 };
+            match votes.iter_mut().find(|v| v.0 == id) {
+                Some(v) => v.1 += weight,
+                None => votes.push((id, weight, i)),
+            }
+            reasons.push(format!("{w}: {}", theory::scale(id).unwrap().name));
+        }
+    }
+    // Most votes wins; on a tie, the word said first.
+    let best = votes.iter().max_by_key(|v| (v.1, std::cmp::Reverse(v.2)))?;
+    let scale = theory::scale(best.0).unwrap();
+    let groove = words
+        .iter()
+        .find_map(|w| FEELS.iter().find(|(k, _)| k == w))
+        .map(|&(w, id)| {
+            reasons.push(format!("{w}: {} feel", groove(id).name.to_lowercase()));
+            groove(id)
+        });
+    let mut tempo = 1.0;
+    for w in &words {
+        if let Some(&(_, f)) = TEMPOS.iter().find(|(k, _)| k == w) {
+            tempo *= f;
+            reasons.push(format!("{w}: tempo ×{f}"));
+        }
+    }
+    // A key only when asked for: "in E", "in F#".
+    let root = words
+        .windows(2)
+        .find(|p| p[0] == "in")
+        .and_then(|p| Note::parse(p[1]));
+    Some(Recipe {
+        scale,
+        root,
+        groove,
+        tempo,
+        reasons,
+    })
 }
 
 /// Chord root of the strummed guitar, in E2..D#3.
@@ -703,9 +1030,13 @@ mod tests {
     fn groove_lines_fill_one_bar() {
         for g in GROOVES {
             let n = g.steps_per_bar();
+            let perc = g.perc.iter().map(|p| p.1);
             for line in [
                 g.kick, g.snare, g.hat, g.open_hat, g.rim, g.bass, g.comp, g.fill,
-            ] {
+            ]
+            .into_iter()
+            .chain(perc)
+            {
                 assert_eq!(line.len(), n, "{}: '{line}'", g.id);
             }
         }
@@ -830,6 +1161,61 @@ mod tests {
             vamp(scale("pelog").unwrap()).host.map(|h| h.id),
             Some("phrygian")
         );
+    }
+
+    #[test]
+    fn the_journey_lowers_one_note_per_mode() {
+        let v = journey();
+        assert_eq!(v.bars(), 28);
+        let modes: Vec<&str> = v
+            .chords
+            .iter()
+            .step_by(4)
+            .map(|c| c.scale.unwrap())
+            .collect();
+        assert_eq!(modes, BRIGHTNESS);
+        let c = |id| scale(id).unwrap();
+        assert_eq!(change(c("ionian"), c("mixolydian")), "7 becomes b7");
+        assert_eq!(change(c("lydian"), c("ionian")), "#4 becomes 4");
+        for ch in &v.chords {
+            let m = scale(ch.scale.unwrap()).unwrap();
+            assert_eq!(ch.pc_mask(0) & !theory::pc_set(m, 0), 0);
+        }
+    }
+
+    #[test]
+    fn words_choose_a_jam() {
+        let r = from_words("Sad Spanish night, slow, in E").unwrap();
+        assert_eq!(r.scale.id, "phrygian-dominant");
+        assert_eq!(from_words("sad and lonely").unwrap().scale.id, "aeolian");
+        assert_eq!(
+            from_words("dark japanese temple").unwrap().scale.id,
+            "hirajoshi"
+        );
+        assert_eq!(r.root, Some(Note::parse("E").unwrap()));
+        assert!(r.tempo < 1.0);
+        let r = from_words("flamenco").unwrap();
+        assert_eq!(
+            (r.scale.id, r.groove.map(|g| g.id)),
+            ("phrygian-dominant", Some("rumba"))
+        );
+        let r = from_words("funky jazz bar").unwrap();
+        assert_eq!(r.scale.id, "dorian");
+        assert_eq!(r.groove.map(|g| g.id), Some("funk"));
+        for w in GENERIC {
+            assert!(MOODS.iter().any(|(k, _)| k == w), "{w}");
+        }
+        assert_eq!(
+            from_words("klezmer wedding party").unwrap().scale.id,
+            "ukrainian-dorian"
+        );
+        assert!(from_words("a b c").is_none());
+        for (_, id) in MOODS {
+            assert!(scale(id).is_some(), "{id}");
+        }
+        for (_, id) in FEELS {
+            assert!(GROOVES.iter().any(|g| g.id == *id), "{id}");
+        }
     }
 
     #[test]

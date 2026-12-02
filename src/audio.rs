@@ -102,13 +102,17 @@ impl Pluck {
 
 /// Drum one-shots made with ElevenLabs by `scripts/drum-kit.py`: raw s16le mono, in `Inst::DRUMS` order.
 const KIT_RATE: f32 = 32_000.0;
-const KIT_PCM: [&[u8]; 6] = [
+const KIT_PCM: [&[u8]; 10] = [
     include_bytes!("../assets/drums/kick.pcm"),
     include_bytes!("../assets/drums/snare.pcm"),
     include_bytes!("../assets/drums/hat.pcm"),
     include_bytes!("../assets/drums/open_hat.pcm"),
     include_bytes!("../assets/drums/rim.pcm"),
     include_bytes!("../assets/drums/crash.pcm"),
+    include_bytes!("../assets/drums/clap.pcm"),
+    include_bytes!("../assets/drums/shaker.pcm"),
+    include_bytes!("../assets/drums/tambourine.pcm"),
+    include_bytes!("../assets/drums/ride.pcm"),
 ];
 
 /// The kit decoded to floats, each sample peak-normalised.
@@ -380,6 +384,10 @@ impl Engine {
                     Inst::Snare => 0.7,
                     Inst::Hat | Inst::OpenHat => 0.3,
                     Inst::Rim => 0.45,
+                    Inst::Clap => 0.5,
+                    Inst::Shaker => 0.22,
+                    Inst::Tambourine => 0.28,
+                    Inst::Ride => 0.3,
                     _ => 0.35,
                 };
                 let Some(i) = drum_index(drum) else { return };
@@ -456,11 +464,20 @@ mod backend {
     use cpal::{FromSample, SampleFormat, SizedSample};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::{channel, Receiver, Sender};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
+    /// A copy of everything sent to the speakers, while recording.
+    type Tap = Arc<Mutex<Option<Vec<f32>>>>;
+
+    // Only the window records; the terminal builds carry the recorder unused.
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub struct Audio {
         tx: Sender<Cmd>,
         playhead: Arc<AtomicU32>,
+        tap: Tap,
+        /// Microseconds from a callback to its samples reaching the speakers.
+        latency_us: Arc<AtomicU32>,
+        sr: u32,
         _stream: cpal::Stream,
     }
 
@@ -473,20 +490,46 @@ mod backend {
             let (tx, rx) = channel();
             let engine = Engine::new(config.sample_rate as f32);
             let playhead = engine.playhead();
-            let channels = config.channels as usize;
+            let sr = config.sample_rate;
+            let tap: Tap = Arc::new(Mutex::new(None));
+            let latency_us = Arc::new(AtomicU32::new(0));
+            let out = Out {
+                channels: config.channels as usize,
+                engine,
+                rx,
+                tap: tap.clone(),
+                latency_us: latency_us.clone(),
+            };
             let stream = match supported.sample_format() {
-                SampleFormat::F32 => build::<f32>(&device, config, channels, engine, rx),
-                SampleFormat::I16 => build::<i16>(&device, config, channels, engine, rx),
-                SampleFormat::U16 => build::<u16>(&device, config, channels, engine, rx),
-                SampleFormat::I32 => build::<i32>(&device, config, channels, engine, rx),
+                SampleFormat::F32 => build::<f32>(&device, config, out),
+                SampleFormat::I16 => build::<i16>(&device, config, out),
+                SampleFormat::U16 => build::<u16>(&device, config, out),
+                SampleFormat::I32 => build::<i32>(&device, config, out),
                 _ => return None,
             }?;
             stream.play().ok()?;
             Some(Audio {
                 tx,
                 playhead,
+                tap,
+                latency_us,
+                sr,
                 _stream: stream,
             })
+        }
+
+        /// Start keeping a copy of the output.
+        #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+        pub fn record(&self) {
+            *self.tap.lock().unwrap() = Some(Vec::with_capacity(self.sr as usize * 120));
+        }
+
+        /// The output since `record`, its sample rate and the output latency in seconds.
+        #[cfg_attr(not(feature = "gui"), allow(dead_code))]
+        pub fn stop_recording(&self) -> Option<(Vec<f32>, u32, f32)> {
+            let pcm = self.tap.lock().unwrap().take()?;
+            let latency = self.latency_us.load(Ordering::Relaxed) as f32 / 1e6;
+            Some((pcm, self.sr, latency))
         }
 
         pub fn send(&self, cmd: Cmd) {
@@ -499,22 +542,38 @@ mod backend {
         }
     }
 
+    struct Out {
+        channels: usize,
+        engine: Engine,
+        rx: Receiver<Cmd>,
+        tap: Tap,
+        latency_us: Arc<AtomicU32>,
+    }
+
     fn build<T: SizedSample + FromSample<f32>>(
         device: &cpal::Device,
         config: cpal::StreamConfig,
-        channels: usize,
-        mut engine: Engine,
-        rx: Receiver<Cmd>,
+        mut o: Out,
     ) -> Option<cpal::Stream> {
         device
             .build_output_stream(
                 config,
-                move |data: &mut [T], _| {
-                    while let Ok(cmd) = rx.try_recv() {
-                        engine.handle(cmd);
+                move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                    while let Ok(cmd) = o.rx.try_recv() {
+                        o.engine.handle(cmd);
                     }
-                    for frame in data.chunks_mut(channels) {
-                        let v = T::from_sample(engine.next());
+                    let ts = info.timestamp();
+                    let lat = ts.playback.duration_since(ts.callback).as_micros();
+                    o.latency_us.store(lat as u32, Ordering::Relaxed);
+                    // Only `record` and `stop_recording` take this lock, so it is almost never busy.
+                    let mut tap = o.tap.try_lock().ok();
+                    let mut rec = tap.as_mut().and_then(|t| t.as_mut());
+                    for frame in data.chunks_mut(o.channels) {
+                        let x = o.engine.next();
+                        if let Some(r) = rec.as_mut() {
+                            r.push(x);
+                        }
+                        let v = T::from_sample(x);
                         frame.iter_mut().for_each(|s| *s = v);
                     }
                 },
@@ -540,6 +599,12 @@ mod backend {
         pub fn send(&self, _: Cmd) {}
 
         pub fn jam_step(&self) -> Option<u32> {
+            None
+        }
+
+        pub fn record(&self) {}
+
+        pub fn stop_recording(&self) -> Option<(Vec<f32>, u32, f32)> {
             None
         }
     }
@@ -598,6 +663,35 @@ mod tests {
         let s: Vec<f32> = (0..44_100 * 4).map(|_| e.next()).collect();
         assert!(s.iter().all(|v| v.abs() <= 1.0));
         assert!(e.voices.is_empty());
+    }
+
+    /// Needs a sound card: `cargo test -- --ignored records_what_is_played`.
+    #[test]
+    #[ignore]
+    fn records_what_is_played() {
+        let a = Audio::new().expect("an output device");
+        let v = crate::jam::vamp(crate::theory::scale("dorian").unwrap());
+        let mix = crate::jam::Mix {
+            drums: true,
+            bass: true,
+            guitar: true,
+        };
+        a.send(Cmd::Jam(Some(crate::jam::pattern(
+            &v,
+            crate::theory::Note::parse("D").unwrap(),
+            100,
+            mix,
+        ))));
+        a.record();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let (pcm, sr, latency) = a.stop_recording().expect("a recording");
+        a.send(Cmd::Jam(None));
+        let secs = pcm.len() as f32 / sr as f32;
+        let rms = (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len() as f32).sqrt();
+        eprintln!("recorded {secs:.2} s at {sr} Hz, rms {rms:.3}, output latency {latency:.3} s");
+        assert!((1.3..1.8).contains(&secs));
+        assert!(rms > 0.01);
+        assert!(a.stop_recording().is_none());
     }
 
     #[test]

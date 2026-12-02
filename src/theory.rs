@@ -408,6 +408,57 @@ pub fn offset_label(s: &Scale, semis: u8) -> String {
     }
 }
 
+/// A scale and root that explain a set of played notes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Guess {
+    pub scale: usize,
+    pub root: u8,
+    pub score: f32,
+}
+
+/// The scales (on any root) that hold every note played, best explanation first.
+///
+/// `weight[pc]` is how much pitch class `pc` was played (seconds, or a count). A scale scores
+/// for the notes it explains, loses a little for each of its notes never played (so the
+/// smallest fitting scale wins), and gains for a root that was played a lot. Notes under 5%
+/// of the loudest are ignored as stray.
+pub fn guess(weight: &[f32; 12], max: usize) -> Vec<Guess> {
+    let top = weight.iter().cloned().fold(0.0, f32::max);
+    if top <= 0.0 {
+        return Vec::new();
+    }
+    let w: Vec<f32> = weight
+        .iter()
+        .map(|&v| if v < 0.05 * top { 0.0 } else { v / top })
+        .collect();
+    let heard = w.iter().filter(|&&v| v > 0.0).count();
+    if heard < 3 {
+        return Vec::new();
+    }
+    let mut out: Vec<Guess> = Vec::new();
+    for (i, s) in SCALES.iter().enumerate() {
+        for root in 0..12u8 {
+            let set = pc_set(s, root);
+            if (0..12).any(|pc| w[pc] > 0.0 && set & 1 << pc == 0) {
+                continue;
+            }
+            let unplayed = (0..12)
+                .filter(|&pc| set & 1 << pc != 0 && w[pc] == 0.0)
+                .count();
+            // Catalogue order is roughly "most common first": a tiny nudge breaks ties.
+            let score = 1.5 * w[root as usize] - 0.4 * unplayed as f32 - 0.002 * i as f32;
+            out.push(Guess {
+                scale: i,
+                root,
+                score,
+            });
+        }
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    out.truncate(max);
+    out
+}
+
 pub fn midi_freq(midi: f32) -> f32 {
     440.0 * 2f32.powf((midi - 69.0) / 12.0)
 }
@@ -512,6 +563,24 @@ mod tests {
         assert_eq!(q("locrian"), "m7b5");
         assert_eq!(q("harmonic-minor"), "m(maj7)");
         assert_eq!(q("phrygian-dominant"), "7");
+    }
+
+    #[test]
+    fn guesses_what_is_played() {
+        let mut w = [0.0f32; 12];
+        let mut play = |s: &str, root: u8, root_weight: f32| {
+            let set = pc_set(scale(s).unwrap(), root);
+            w = std::array::from_fn(|pc| (set & 1 << pc != 0) as u8 as f32);
+            w[root as usize] = root_weight;
+            let g = guess(&w, 3);
+            (SCALES[g[0].scale].id, g[0].root)
+        };
+        assert_eq!(play("dorian", 2, 3.0), ("dorian", 2));
+        assert_eq!(play("phrygian-dominant", 4, 3.0), ("phrygian-dominant", 4));
+        assert_eq!(play("minor-pentatonic", 9, 3.0), ("minor-pentatonic", 9));
+        assert_eq!(play("ionian", 0, 3.0), ("ionian", 0));
+        assert_eq!(play("hirajoshi", 4, 3.0), ("hirajoshi", 4));
+        assert!(guess(&[0.0; 12], 3).is_empty());
     }
 
     #[test]

@@ -9,9 +9,11 @@ use crate::audio::{self, Audio, Cmd};
 use crate::fretboard::{self, Board, Kind, Labels, TUNINGS};
 use crate::jam::{self, Mix, Vamp, GROOVES};
 use crate::lessons::LESSONS;
+use crate::licks::{self, PNote};
 use crate::listen::{Heard, Mic};
 use crate::player;
 use crate::quiz::{self, Level, Question, Rng};
+use crate::record;
 use crate::theory::{self, chord_suffix, fit, Note, Scale, ROOTS, SCALES};
 
 const ROOT: Color32 = Color32::from_rgb(229, 72, 77);
@@ -22,6 +24,7 @@ const ONLY_A: Color32 = Color32::from_rgb(214, 64, 159);
 const ONLY_B: Color32 = Color32::from_rgb(62, 99, 221);
 /// Notes the player plays into the microphone.
 const YOU: Color32 = Color32::from_rgb(140, 230, 255);
+const LICK: Color32 = Color32::from_rgb(196, 140, 255);
 const WOOD: Color32 = Color32::from_rgb(58, 40, 30);
 const WOOD_EDGE: Color32 = Color32::from_rgb(38, 26, 20);
 const FRET: Color32 = Color32::from_rgb(190, 190, 198);
@@ -53,6 +56,7 @@ enum Tab {
 struct JamKey {
     root: usize,
     scale: usize,
+    journey: bool,
     groove: Option<usize>,
     bpm: u32,
     mix: [bool; 3],
@@ -70,6 +74,26 @@ struct Tally {
 struct Flash {
     cell: (usize, u8),
     at: f64,
+}
+
+/// Call and response: the app plays a phrase, then listens to it played back.
+enum Call {
+    Idle,
+    /// The phrase is sounding; listening starts at `listen_at`.
+    Calling {
+        listen_at: f64,
+    },
+    Listening {
+        until: f64,
+    },
+    Done {
+        hits: Vec<bool>,
+    },
+}
+
+struct Recording {
+    label: String,
+    started: f64,
 }
 
 struct App {
@@ -113,6 +137,22 @@ struct App {
     /// Recent notes and when they started, for the fading trail on the neck.
     trail: Vec<(u8, f64)>,
     tally: Tally,
+    jam_journey: bool,
+    jam_words: String,
+    /// What the last description was understood as.
+    jam_words_reply: String,
+    /// Seconds each pitch class was heard, fading over about 20 s: what scale is this?
+    detect: [f32; 12],
+    last_frame: f64,
+    recording: Option<Recording>,
+    rec_msg: String,
+    /// Chosen lick of the current scale; one past the last is a random phrase.
+    lick: usize,
+    random: Vec<PNote>,
+    call: Call,
+    call_played: Vec<u8>,
+    call_level: u32,
+    call_score: (u32, u32),
     #[cfg(debug_assertions)]
     frames: u32,
 }
@@ -178,12 +218,33 @@ impl App {
             heard: None,
             trail: Vec::new(),
             tally: Tally::default(),
+            jam_journey: false,
+            jam_words: String::new(),
+            jam_words_reply: String::new(),
+            detect: [0.0; 12],
+            last_frame: 0.0,
+            recording: None,
+            rec_msg: String::new(),
+            lick: 0,
+            random: Vec::new(),
+            call: Call::Idle,
+            call_played: Vec::new(),
+            call_level: 0,
+            call_score: (0, 0),
             #[cfg(debug_assertions)]
             frames: 0,
         };
-        // Debug builds only: start with the band playing (for screenshots of the Jam tab).
-        if cfg!(debug_assertions) && std::env::var_os("FRETMODES_JAM").is_some() {
-            app.set_jam(true);
+        // Debug builds only: start with the band playing (for screenshots of the Jam tab),
+        // on the mode journey, or from a description.
+        if cfg!(debug_assertions) {
+            app.jam_journey = std::env::var_os("FRETMODES_JOURNEY").is_some();
+            if let Ok(words) = std::env::var("FRETMODES_WORDS") {
+                app.jam_words = words;
+                app.apply_words();
+            }
+            if std::env::var_os("FRETMODES_JAM").is_some() {
+                app.set_jam(true);
+            }
         }
         app
     }
@@ -285,7 +346,11 @@ impl App {
     }
 
     fn vamp(&self) -> Vamp {
-        let mut v = jam::vamp(&SCALES[self.scale]);
+        let mut v = if self.jam_journey {
+            jam::journey()
+        } else {
+            jam::vamp(&SCALES[self.scale])
+        };
         if let Some(g) = self.jam_groove {
             v.groove = &GROOVES[g];
         }
@@ -296,6 +361,7 @@ impl App {
         JamKey {
             root: self.root,
             scale: self.scale,
+            journey: self.jam_journey,
             groove: self.jam_groove,
             bpm: self.jam_bpm,
             mix: self.jam_mix,
@@ -351,11 +417,11 @@ impl App {
 
     /// Where a note stands against the scale and, while the band plays, the chord.
     fn judge(&self, midi: u8) -> (String, Color32) {
-        let s = &SCALES[self.scale];
+        let v = self.vamp();
+        let s = self.jam_scale(&v);
         let root = self.root_note().pc();
         let semis = (midi % 12 + 12 - root) % 12;
         let degree = theory::offset_label(s, semis);
-        let v = self.vamp();
         let chord = self
             .jam_on
             .then(|| v.chords[self.jam_place(&v).0.chord].clone());
@@ -380,9 +446,20 @@ impl App {
 
     /// Read the input once a frame; count each new note once.
     fn update_listen(&mut self, now: f64) {
+        let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.25);
+        self.last_frame = now;
+        self.update_call(now);
         let Some(mic) = &self.mic else { return };
         let h = mic.heard();
+        let fade = (-dt / 20.0).exp();
+        self.detect.iter_mut().for_each(|w| *w *= fade);
+        if let Some(n) = h {
+            self.detect[n.midi as usize % 12] += dt;
+        }
         if let Some(n) = h.filter(|n| self.heard.map(|o| o.midi) != Some(n.midi)) {
+            if matches!(self.call, Call::Listening { .. }) {
+                self.call_played.push(n.midi);
+            }
             let (_, color) = self.judge(n.midi);
             self.tally.notes += 1;
             self.tally.in_scale += (color != ROOT) as u32;
@@ -417,6 +494,172 @@ impl App {
                 0.0
             },
         })
+    }
+}
+
+impl App {
+    /// The scale to play now: the journey's current mode, or the chosen scale.
+    fn jam_scale(&self, v: &Vamp) -> &'static Scale {
+        let chord = &v.chords[self.jam_place(v).0.chord];
+        chord
+            .scale
+            .and_then(theory::scale)
+            .unwrap_or(&SCALES[self.scale])
+    }
+
+    /// The lick or phrase chosen for the scale of the moment, with its name.
+    fn phrase(&mut self, s: &'static Scale) -> (String, Vec<PNote>) {
+        let mut all = licks::licks(s);
+        if self.lick > all.len() {
+            self.lick = 0;
+        }
+        if self.lick == all.len() {
+            if self.random.is_empty() {
+                self.random = licks::random_phrase(s, self.call_level, &mut self.rng);
+            }
+            return (
+                format!("Random phrase, level {}", self.call_level + 1),
+                self.random.clone(),
+            );
+        }
+        all.swap_remove(self.lick)
+    }
+
+    /// Milliseconds to the next downbeat while the band plays, so phrases start on the one.
+    fn ms_to_bar(&self) -> u32 {
+        let (Some(step), true) = (self.audio.as_ref().and_then(|a| a.jam_step()), self.jam_on)
+        else {
+            return 0;
+        };
+        let g = self.vamp().groove;
+        let spb = g.steps_per_bar() as u32;
+        let step_ms = 60_000.0 / (self.jam_bpm * g.steps_per_beat) as f32;
+        ((spb - step % spb) as f32 * step_ms) as u32
+    }
+
+    fn play_phrase(&self, phrase: &[PNote]) -> u32 {
+        let delay = self.ms_to_bar();
+        let bpm = if self.jam_on { self.jam_bpm } else { self.bpm };
+        self.send(Cmd::Notes(licks::events(
+            self.root_note(),
+            phrase,
+            bpm,
+            delay,
+        )));
+        delay + licks::eighths(phrase) * 30_000 / bpm
+    }
+
+    /// Play the phrase, then listen for it.
+    fn start_call(&mut self, now: f64, phrase: &[PNote]) {
+        if self.mic.is_none() {
+            self.set_listen(true);
+        }
+        let ms = self.play_phrase(phrase);
+        self.call_played.clear();
+        // A little after the last note, so its ring from the speakers is not taken for the player.
+        self.call = Call::Calling {
+            listen_at: now + ms as f64 / 1000.0 + 0.25,
+        };
+    }
+
+    fn update_call(&mut self, now: f64) {
+        match self.call {
+            Call::Calling { listen_at } if now >= listen_at => {
+                let bpm = if self.jam_on { self.jam_bpm } else { self.bpm };
+                let s = self.jam_scale(&self.vamp());
+                let (_, p) = self.phrase(s);
+                let secs = licks::eighths(&p) as f64 * 30.0 / bpm as f64;
+                self.call = Call::Listening {
+                    until: now + secs * 1.6 + 2.0,
+                };
+                self.call_played.clear();
+            }
+            Call::Listening { until } => {
+                let s = self.jam_scale(&self.vamp());
+                let (_, p) = self.phrase(s);
+                let enough = self.call_played.len() >= p.len() && self.heard.is_none();
+                if now >= until || enough {
+                    let expected = licks::midis(self.root_note(), &p);
+                    let hits = licks::compare(&expected, &self.call_played);
+                    let all = hits.iter().all(|&h| h);
+                    self.call_score.1 += 1;
+                    if all {
+                        self.call_score.0 += 1;
+                        if self.lick == licks::licks(s).len() {
+                            self.call_level = (self.call_level + 1).min(5);
+                        }
+                    }
+                    self.call = Call::Done { hits };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn start_recording(&mut self, now: f64) {
+        let Some(a) = &self.audio else { return };
+        a.record();
+        if let Some(m) = &self.mic {
+            m.record();
+        }
+        let label = if self.jam_journey {
+            format!("{}-journey", self.root_note())
+        } else {
+            format!("{}-{}", self.root_note(), SCALES[self.scale].id)
+        };
+        self.recording = Some(Recording {
+            label,
+            started: now,
+        });
+        self.rec_msg.clear();
+    }
+
+    fn stop_recording(&mut self) {
+        let Some(rec) = self.recording.take() else {
+            return;
+        };
+        let Some((band, sr, out_latency)) = self.audio.as_ref().and_then(|a| a.stop_recording())
+        else {
+            return;
+        };
+        let mixed = match self.mic.as_ref().and_then(|m| m.stop_recording()) {
+            Some((guitar, gsr, in_latency)) => {
+                record::mix(&band, sr, &guitar, gsr, out_latency + in_latency)
+            }
+            None => record::mix(&band, sr, &[], sr, 0.0),
+        };
+        let path = record::path(&rec.label);
+        self.rec_msg = match std::fs::write(&path, record::wav(&mixed, sr)) {
+            Ok(()) => format!(
+                "Saved {:.0} s to {}",
+                mixed.len() as f32 / sr as f32,
+                path.display()
+            ),
+            Err(e) => format!("Could not save {}: {e}", path.display()),
+        };
+    }
+
+    /// Set up the band from a description.
+    fn apply_words(&mut self) {
+        let Some(r) = jam::from_words(&self.jam_words) else {
+            self.jam_words_reply =
+                "No idea yet: try words like sad, spanish, jazz, dreamy, klezmer, japanese, funky, slow…"
+                    .into();
+            return;
+        };
+        self.jam_journey = false;
+        self.scale = theory::scale_index(r.scale.id);
+        if let Some(n) = r.root {
+            self.root = n.pc() as usize;
+        }
+        self.jam_groove = r
+            .groove
+            .and_then(|g| GROOVES.iter().position(|x| x.id == g.id));
+        let groove = self.vamp().groove;
+        self.jam_tempo_for = groove.id;
+        self.jam_bpm = ((groove.bpm as f32 * r.tempo).round() as u32).clamp(50, 200);
+        self.jam_words_reply = r.reasons.join(" · ");
+        self.set_jam(true);
     }
 }
 
@@ -521,6 +764,8 @@ struct BoardOpts {
     chord: Option<Highlight>,
     /// Notes the player played (MIDI) and how strongly to ring them (0..1).
     heard: Vec<(u8, f32)>,
+    /// A lick's fingering, (string, fret), numbered in playing order.
+    path: Vec<(usize, u8)>,
 }
 
 #[derive(Clone, Copy)]
@@ -680,6 +925,23 @@ fn fretboard_ui(
                 label,
             );
         }
+    }
+
+    // A lick: small numbered badges above each note, in order.
+    let mut seen: Vec<((usize, u8), u32)> = Vec::new();
+    for (i, &cell) in opts.path.iter().enumerate() {
+        let n = seen.iter().filter(|(c, _)| *c == cell).count() as f32;
+        seen.push((cell, i as u32));
+        let c = Pos2::new(g.cell_x(cell.1), g.string_y(cell.0))
+            + Vec2::new(r * 0.85 + n * r * 0.9, -r * 0.85);
+        painter.circle_filled(c, r * 0.5, LICK);
+        painter.text(
+            c,
+            Align2::CENTER_CENTER,
+            (i + 1).to_string(),
+            FontId::proportional(r * 0.62),
+            Color32::BLACK,
+        );
     }
 
     // What the player is playing: a ring wherever that pitch sits on the neck.
@@ -1220,10 +1482,15 @@ impl App {
     }
 
     fn jam_tab(&mut self, ui: &mut egui::Ui) {
-        let s = &SCALES[self.scale];
         let root = self.root_note();
         let v = self.vamp();
-        let auto = jam::vamp(s).groove;
+        let s = self.jam_scale(&v);
+        let auto = if self.jam_journey {
+            v.groove
+        } else {
+            jam::vamp(&SCALES[self.scale]).groove
+        };
+        let now = ui.input(|i| i.time);
 
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1231,7 +1498,29 @@ impl App {
                 root_picker(ui, &mut self.root);
                 ui.add_space(12.0);
                 caption(ui, "SCALE");
-                scale_combo(ui, "jam_scale", &mut self.scale);
+                if scale_combo(ui, "jam_scale", &mut self.scale) {
+                    self.jam_journey = false;
+                }
+                ui.toggle_value(&mut self.jam_journey, "🌈  Mode journey")
+                    .on_hover_text(
+                        "The band walks down the seven modes on this root, brightest to darkest, \
+                         four bars each: every step lowers one note.",
+                    );
+            });
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, "OR DESCRIBE IT");
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.jam_words)
+                        .hint_text("sad spanish night, slow, in E")
+                        .desired_width(300.0),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if ui.button("✨  Make it").clicked() || enter {
+                    self.apply_words();
+                }
+                if !self.jam_words_reply.is_empty() {
+                    ui.label(RichText::new(&self.jam_words_reply).weak());
+                }
             });
             ui.horizontal_wrapped(|ui| {
                 caption(ui, "FEEL");
@@ -1292,23 +1581,63 @@ impl App {
                     } else {
                         COMMON.gamma_multiply(0.55)
                     });
-                let space = ui.input(|i| i.key_pressed(egui::Key::Space));
+                // Space toggles the band, unless it is typed into the description.
+                let typing = ui.ctx().memory(|m| m.focused().is_some());
+                let space = !typing && ui.input(|i| i.key_pressed(egui::Key::Space));
                 if ui.add(button).on_hover_text("Space").clicked() || space {
+                    if self.jam_on {
+                        self.stop_recording();
+                    }
                     self.set_jam(!self.jam_on);
+                }
+                let rec_label = match &self.recording {
+                    Some(r) => format!("⏹  Save  {:.0} s", now - r.started),
+                    None => "⏺  Record".into(),
+                };
+                let rec = egui::Button::new(RichText::new(rec_label).size(16.0))
+                    .min_size(Vec2::new(110.0, 48.0))
+                    .fill(if self.recording.is_some() {
+                        ROOT.gamma_multiply(0.8)
+                    } else {
+                        ui.visuals().widgets.inactive.bg_fill
+                    });
+                let hint = if self.mic.is_some() {
+                    "Record the band and your guitar to a WAV file"
+                } else {
+                    "Record the band to a WAV file (turn on Listen to me to record your guitar too)"
+                };
+                if ui
+                    .add_enabled(self.jam_on || self.recording.is_some(), rec)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    match self.recording {
+                        Some(_) => self.stop_recording(),
+                        None => self.start_recording(now),
+                    }
                 }
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("{root} {}  ·  {}", s.name, v.groove.name))
-                            .size(22.0)
-                            .strong(),
-                    );
+                    let title = if self.jam_journey {
+                        format!("{root} {}  ·  the mode journey  ·  {}", s.name, v.groove.name)
+                    } else {
+                        format!("{root} {}  ·  {}", s.name, v.groove.name)
+                    };
+                    ui.label(RichText::new(title).size(22.0).strong());
                     let host = match v.host {
                         Some(h) => format!(
                             "{} has no chords of its own: the band plays {root} {}'s, which it fits.",
                             s.name, h.name
                         ),
-                        None if s.id.contains("blues") => {
+                        None if self.jam_journey => {
+                            let i = theory::BRIGHTNESS.iter().position(|&m| m == s.id).unwrap_or(0);
+                            let prev = theory::scale(theory::BRIGHTNESS[(i + 6) % 7]).unwrap();
+                            match i {
+                                0 => "Lydian, the brightest. Each step down lowers one note.".into(),
+                                _ => format!("From {}: {}.", prev.name, jam::change(prev, s)),
+                            }
+                        }
+                        None if v.chords.len() == 12 => {
                             "The 12-bar blues: the form the blues scale was born over.".into()
                         }
                         None => "The progression that makes this mode sound like itself.".into(),
@@ -1317,17 +1646,56 @@ impl App {
                 });
             });
             ui.add_space(8.0);
-            progression_ui(ui, &v, root, place, live, self.audio.as_ref());
+            if self.jam_journey {
+                // The ladder of modes, then the four chords of the one playing.
+                let mode = place.chord / 4;
+                ui.horizontal_wrapped(|ui| {
+                    for (i, id) in theory::BRIGHTNESS.iter().enumerate() {
+                        let name = theory::scale(id).unwrap().name;
+                        let text = if i == mode {
+                            RichText::new(name).size(18.0).strong().color(COLOUR)
+                        } else {
+                            RichText::new(name).size(15.0).weak()
+                        };
+                        ui.label(text);
+                        if i < 6 {
+                            ui.label(RichText::new("›").weak());
+                        }
+                    }
+                });
+                let four = Vamp {
+                    chords: v.chords[mode * 4..mode * 4 + 4].to_vec(),
+                    groove: v.groove,
+                    host: None,
+                };
+                let at = jam::Place {
+                    chord: place.chord % 4,
+                    ..place
+                };
+                progression_ui(ui, &four, root, at, live, self.audio.as_ref());
+            } else {
+                progression_ui(ui, &v, root, place, live, self.audio.as_ref());
+            }
             ui.add_space(4.0);
             beat_dots(ui, place, live);
             ui.add_space(4.0);
             ui.label(RichText::new(jam::tip(s, &v, place.chord, root)).size(16.0));
+            if !self.rec_msg.is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("⏺  {}", self.rec_msg)).color(COMMON));
+                    if ui.small_button("✕").clicked() {
+                        self.rec_msg.clear();
+                    }
+                });
+            }
         });
         ui.add_space(4.0);
         if self.mic.is_some() || self.mic_missing {
             self.listen_card(ui);
             ui.add_space(4.0);
         }
+        let path = self.licks_card(ui, s, now);
+        ui.add_space(4.0);
 
         let board = fretboard::build(
             s,
@@ -1347,6 +1715,7 @@ impl App {
                 BoardOpts {
                     chord,
                     heard,
+                    path,
                     ..Default::default()
                 },
             );
@@ -1355,6 +1724,7 @@ impl App {
                 (COLOUR, "colour note"),
                 (TONE, "scale note"),
                 (Color32::WHITE, "ringed: in the chord, land here"),
+                (LICK, "the lick, in order"),
             ];
             if self.mic.is_some() {
                 items.push((YOU, "what you play"));
@@ -1411,6 +1781,36 @@ impl App {
                         ))
                         .weak(),
                     );
+                    let guesses = theory::guess(&self.detect, 3);
+                    let name = |g: &theory::Guess| {
+                        format!("{} {}", ROOTS[g.root as usize], SCALES[g.scale].name)
+                    };
+                    ui.horizontal_wrapped(|ui| match guesses.first() {
+                        Some(g) => {
+                            ui.label(
+                                RichText::new(format!("🔎  Sounds like {}", name(g)))
+                                    .size(17.0)
+                                    .strong()
+                                    .color(YOU),
+                            );
+                            if guesses.len() > 1 {
+                                let others: Vec<String> = guesses[1..].iter().map(name).collect();
+                                ui.label(RichText::new(format!("or {}", others.join(", "))).weak());
+                            }
+                            if ui.button("Jam in it").clicked() {
+                                self.root = g.root as usize;
+                                self.scale = g.scale;
+                                self.jam_journey = false;
+                            }
+                            if ui.small_button("Forget").clicked() {
+                                self.detect = [0.0; 12];
+                            }
+                        }
+                        None => caption(
+                            ui,
+                            "🔎  Noodle a few notes of any scale and I will tell you which one it is.",
+                        ),
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Reset score").clicked() {
@@ -1421,6 +1821,114 @@ impl App {
         });
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(30));
+    }
+
+    /// Licks of the scale of the moment, as tablature, to hear or to play back.
+    /// Returns the fingering, to number the notes on the neck.
+    fn licks_card(&mut self, ui: &mut egui::Ui, s: &'static Scale, now: f64) -> Vec<(usize, u8)> {
+        let all = licks::licks(s);
+        let (name, phrase) = self.phrase(s);
+        let root = self.root_note();
+        let midis = licks::midis(root, &phrase);
+        let fingers = licks::fingering(&midis, root, self.tuning(), self.frets);
+        let spelled: Vec<String> = midis
+            .iter()
+            .map(|&m| {
+                let semis = (m % 12 + 12 - root.pc()) % 12;
+                match s.degree_index(semis) {
+                    Some(i) => s.spell(root)[i].to_string(),
+                    None => ROOTS[m as usize % 12].to_string(),
+                }
+            })
+            .collect();
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                caption(ui, "LICKS");
+                egui::ComboBox::from_id_salt("lick")
+                    .selected_text(&name)
+                    .width(280.0)
+                    .show_ui(ui, |ui| {
+                        for (i, (n, _)) in all.iter().enumerate() {
+                            ui.selectable_value(&mut self.lick, i, n);
+                        }
+                        ui.separator();
+                        if ui
+                            .selectable_value(
+                                &mut self.lick,
+                                all.len(),
+                                "🎲  Random phrase, levelled",
+                            )
+                            .clicked()
+                        {
+                            self.random.clear();
+                        }
+                    });
+                if ui.button("▶  Hear it").clicked() {
+                    self.play_phrase(&phrase);
+                }
+                let busy = matches!(self.call, Call::Calling { .. } | Call::Listening { .. });
+                if ui
+                    .add_enabled(!busy, egui::Button::new("🎤  Your turn"))
+                    .on_hover_text(
+                        "Call and response: I play it (on the next bar if the band is on), \
+                         then you play it back on your guitar and I score you.",
+                    )
+                    .clicked()
+                {
+                    self.start_call(now, &phrase);
+                }
+                if self.lick == all.len() && ui.button("🎲  New phrase").clicked() {
+                    self.random.clear();
+                    self.call = Call::Idle;
+                }
+                let (ok, total) = self.call_score;
+                if total > 0 {
+                    caption(ui, &format!("{ok} of {total} played back right"));
+                }
+            });
+            ui.label(RichText::new(licks::tab(&phrase, &fingers, self.tuning())).monospace());
+            match &self.call {
+                Call::Idle => {}
+                Call::Calling { .. } => {
+                    ui.label(RichText::new("👂  Listen…").size(18.0).strong());
+                    ui.ctx().request_repaint();
+                }
+                Call::Listening { .. } => {
+                    let heard: Vec<&str> = self
+                        .call_played
+                        .iter()
+                        .map(|&m| ROOTS[m as usize % 12])
+                        .collect();
+                    ui.label(
+                        RichText::new(format!("🎸  Your turn!  {}", heard.join(" ")))
+                            .size(18.0)
+                            .strong()
+                            .color(YOU),
+                    );
+                    ui.ctx().request_repaint();
+                }
+                Call::Done { hits } => {
+                    ui.horizontal_wrapped(|ui| {
+                        let n = hits.iter().filter(|&&h| h).count();
+                        let verdict = if n == hits.len() {
+                            "🎉  Perfect!".to_string()
+                        } else {
+                            format!("{n} of {} notes.", hits.len())
+                        };
+                        ui.label(RichText::new(verdict).size(18.0).strong());
+                        for (name, &hit) in spelled.iter().zip(hits) {
+                            ui.label(RichText::new(name).size(18.0).strong().color(if hit {
+                                COMMON
+                            } else {
+                                ROOT
+                            }));
+                        }
+                    });
+                }
+            }
+        });
+        fingers
     }
 
     fn learn_tab(&mut self, ui: &mut egui::Ui) {
@@ -2036,6 +2544,7 @@ impl eframe::App for App {
                         });
                     }
                     if ui.button("⏹  Stop sound").clicked() {
+                        self.stop_recording();
                         self.send(Cmd::Stop);
                         self.drone = false;
                         self.set_jam(false);

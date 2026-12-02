@@ -7,11 +7,16 @@ mod fretboard;
 mod gui;
 mod jam;
 mod lessons;
+// Call and response, and recording, are the window's; the CLI uses the rest.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+mod licks;
 // Only the window listens to the player; the tests run in every build.
 #[cfg_attr(not(feature = "gui"), allow(dead_code, unused_imports))]
 mod listen;
 mod player;
 mod quiz;
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+mod record;
 mod theory;
 mod tui;
 
@@ -31,6 +36,10 @@ USAGE
   fretmodes fit <scale> [opts]   over which scales/modes can <scale> be played?
   fretmodes play <scale> [opts]  hear a scale
   fretmodes jam <scale> [opts]   jam over a backing band in that scale
+  fretmodes jam journey [opts]   the band walks through the seven modes on one root
+  fretmodes jam \"<words>\"        a jam to fit a description: \"sad spanish, slow\"
+  fretmodes detect <notes...>    which scales hold these notes? (the first is the likely root)
+  fretmodes licks <scale> [opts] licks in a scale, as tablature
   fretmodes list                 list every scale
   fretmodes tunings              list tunings
   fretmodes lessons [N] [--markdown]
@@ -44,7 +53,7 @@ OPTIONS
   -d, --degrees          label notes by degree (1 b3 5...) instead of name
       --bpm <n>          tempo for `play` and `jam` (default 110; the groove's own for `jam`)
       --groove <id>      feel for `jam`: pop, funk, rock, halftime, dream, shuffle,
-                         swing, bossa, bulgar
+                         swing, bossa, bulgar, rumba
       --wav <file>       `jam`: write the backing track to a WAV file instead of playing it
       --loops <n>        `jam --wav`: times through the progression (default: about a minute)
       --mute <parts>     `jam`: leave out drums, bass and/or guitar (e.g. --mute bass,guitar)
@@ -56,10 +65,15 @@ EXAMPLES
   fretmodes fit egyptian -r C
   fretmodes jam mixolydian -r G
   fretmodes jam blues -r A --wav a-blues.wav
+  fretmodes jam \"dark japanese temple in E\"
+  fretmodes detect E F G# A B C D
+  fretmodes licks dorian -r D
 ";
 
 struct Opts {
     root: Note,
+    /// `--root` was given (a description's "in E" does not override it).
+    root_set: bool,
     tuning: &'static fretboard::Tuning,
     frets: u8,
     position: Option<usize>,
@@ -77,6 +91,7 @@ struct Opts {
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts {
         root: Note::parse("C").unwrap(),
+        root_set: false,
         tuning: &TUNINGS[0],
         frets: 24,
         position: None,
@@ -97,6 +112,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "-r" | "--root" => {
                 let v = value(a)?;
                 o.root = Note::parse(&v).ok_or(format!("unknown note '{v}'"))?;
+                o.root_set = true;
             }
             "-t" | "--tuning" => {
                 let v = value(a)?;
@@ -289,33 +305,60 @@ fn play(o: &Opts) -> Result<(), String> {
 }
 
 fn jam_cmd(o: &Opts) -> Result<(), String> {
-    let s = find_scale(o)?;
-    let mut v = jam::vamp(s);
+    let words = o.positional[1..].join(" ");
+    if words.is_empty() {
+        return Err("jam what? a scale, `journey`, or a few words (see `fretmodes list`)".into());
+    }
+    let mut root = o.root;
+    let mut tempo = 1.0;
+    let (title, mut v) = if words == "journey" {
+        (
+            "the mode journey (brightest to darkest)".to_string(),
+            jam::journey(),
+        )
+    } else if let Some(s) = scale(&words) {
+        let v = jam::vamp(s);
+        if let Some(h) = v.host {
+            println!(
+                "({} has no chords of its own: these are {} {}'s.)",
+                s.name, root, h.name
+            );
+        }
+        (s.name.to_string(), v)
+    } else {
+        let r = jam::from_words(&words).ok_or(format!(
+            "'{words}' is not a scale, and no word in it suggests one (try: sad, spanish, jazz, dreamy...)"
+        ))?;
+        println!("{}", r.reasons.join(", "));
+        if let (Some(n), false) = (r.root, o.root_set) {
+            root = n;
+        }
+        tempo = r.tempo;
+        let mut v = jam::vamp(r.scale);
+        if let Some(g) = r.groove {
+            v.groove = g;
+        }
+        (r.scale.name.to_string(), v)
+    };
     if let Some(g) = o.groove {
         v.groove = g;
     }
-    let bpm = o.bpm.unwrap_or(v.groove.bpm);
+    let bpm = o
+        .bpm
+        .unwrap_or(((v.groove.bpm as f32 * tempo).round() as u32).clamp(40, 240));
     let on = |part: &str| !o.mute.iter().any(|m| m == part);
     let mix = jam::Mix {
         drums: on("drums"),
         bass: on("bass"),
         guitar: on("guitar"),
     };
-    let pattern = jam::pattern(&v, o.root, bpm, mix);
-    let chords: Vec<String> = v.chords.iter().map(|c| c.name(o.root)).collect();
+    let pattern = jam::pattern(&v, root, bpm, mix);
+    let chords: Vec<String> = v.chords.iter().map(|c| c.name(root)).collect();
     println!(
-        "{} {} over a {} groove at {bpm} bpm: {}",
-        o.root,
-        s.name,
+        "{root} {title} over a {} groove at {bpm} bpm: {}",
         v.groove.name.to_lowercase(),
         chords.join(" | ")
     );
-    if let Some(h) = v.host {
-        println!(
-            "({} has no chords of its own: these are {} {}'s.)",
-            s.name, o.root, h.name
-        );
-    }
     if let Some(path) = &o.wav {
         let loop_s = v.steps() as f32 * 60.0 / (bpm * v.groove.steps_per_beat) as f32;
         let loops = o.loops.unwrap_or((60.0 / loop_s).ceil().max(1.0) as u32);
@@ -327,7 +370,7 @@ fn jam_cmd(o: &Opts) -> Result<(), String> {
         // Stop on the downbeat after the last loop, then let it ring out.
         e.handle(audio::Cmd::Jam(None));
         pcm.extend((0..sr / 2).map(|_| e.next()));
-        std::fs::write(path, wav(&pcm, sr)).map_err(|err| format!("{path}: {err}"))?;
+        std::fs::write(path, record::wav(&pcm, sr)).map_err(|err| format!("{path}: {err}"))?;
         println!(
             "wrote {path}: {loops} loops, {:.0} s",
             pcm.len() as f32 / sr as f32
@@ -356,12 +399,26 @@ fn jam_cmd(o: &Opts) -> Result<(), String> {
                 .iter()
                 .map(|&t| {
                     let semis = (c.root_semis() + t) % 12;
-                    Note::from_root_index(((o.root.pc() + semis) % 12) as usize).to_string()
+                    Note::from_root_index(((root.pc() + semis) % 12) as usize).to_string()
                 })
                 .collect();
+            // On the journey: the mode, and what changed from the one before.
+            let mode = c
+                .scale
+                .and_then(scale)
+                .map(|m| {
+                    let i = theory::BRIGHTNESS
+                        .iter()
+                        .position(|&b| b == m.id)
+                        .unwrap_or(0);
+                    let prev = scale(theory::BRIGHTNESS[(i + 6) % 7]).unwrap();
+                    let what = format!("{root} {} ({})", m.name, jam::change(prev, m));
+                    format!("{what:<38}")
+                })
+                .unwrap_or_default();
             print!(
-                "\r  {:<width$}  {:<9} {beats}   land on {:<14}",
-                c.name(o.root),
+                "\r  {mode}{:<width$}  {:<9} {beats}   land on {:<14}",
+                c.name(root),
                 c.numeral(),
                 tones.join(" ")
             );
@@ -374,26 +431,40 @@ fn jam_cmd(o: &Opts) -> Result<(), String> {
     Ok(())
 }
 
-/// A 16-bit mono WAV file.
-fn wav(samples: &[f32], sr: u32) -> Vec<u8> {
-    let data = samples.len() as u32 * 2;
-    let mut out = Vec::with_capacity(44 + data as usize);
-    out.extend(b"RIFF");
-    out.extend((36 + data).to_le_bytes());
-    out.extend(b"WAVEfmt ");
-    out.extend(16u32.to_le_bytes());
-    out.extend(1u16.to_le_bytes());
-    out.extend(1u16.to_le_bytes());
-    out.extend(sr.to_le_bytes());
-    out.extend((sr * 2).to_le_bytes());
-    out.extend(2u16.to_le_bytes());
-    out.extend(16u16.to_le_bytes());
-    out.extend(b"data");
-    out.extend(data.to_le_bytes());
-    for s in samples {
-        out.extend(((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+fn detect(o: &Opts) -> Result<(), String> {
+    let mut w = [0.0f32; 12];
+    for (i, n) in o.positional[1..].iter().enumerate() {
+        let note = Note::parse(n).ok_or(format!("unknown note '{n}'"))?;
+        w[note.pc() as usize] += if i == 0 { 2.0 } else { 1.0 };
     }
-    out
+    let guesses = theory::guess(&w, 8);
+    if guesses.is_empty() {
+        return Err(
+            "give at least three different notes, e.g. `fretmodes detect E F G# A B`".into(),
+        );
+    }
+    for g in guesses {
+        let s = &SCALES[g.scale];
+        let root = Note::from_root_index(g.root as usize);
+        let notes: Vec<String> = s.spell(root).iter().map(|n| n.to_string()).collect();
+        println!("  {:<26} {}", format!("{root} {}", s.name), notes.join(" "));
+    }
+    Ok(())
+}
+
+fn licks_cmd(o: &Opts) -> Result<(), String> {
+    let s = find_scale(o)?;
+    for (name, phrase) in licks::licks(s) {
+        let m = licks::midis(o.root, &phrase);
+        let f = licks::fingering(&m, o.root, o.tuning, o.frets);
+        println!(
+            "{} {}: {name}\n{}\n",
+            o.root,
+            s.name,
+            licks::tab(&phrase, &f, o.tuning)
+        );
+    }
+    Ok(())
 }
 
 fn list() {
@@ -460,6 +531,8 @@ fn main() -> ExitCode {
         Some("fit") => fit_cmd(&o),
         Some("play") => play(&o),
         Some("jam") => jam_cmd(&o),
+        Some("detect") => detect(&o),
+        Some("licks") => licks_cmd(&o),
         Some("list") => {
             list();
             Ok(())

@@ -62,14 +62,21 @@ mod backend {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample};
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    /// Everything captured while recording.
+    type Tap = Arc<Mutex<Option<Vec<f32>>>>;
 
     /// The input stream plus a thread analysing it about 30 times a second.
     pub struct Mic {
         latest: Arc<Mutex<Option<Heard>>>,
         stop: Arc<AtomicBool>,
+        tap: Tap,
+        /// Microseconds from capture to the callback.
+        latency_us: Arc<AtomicU32>,
+        sr: u32,
         _stream: cpal::Stream,
     }
 
@@ -83,11 +90,20 @@ mod backend {
             let channels = config.channels as usize;
             let frame = (2.4 * sr / MIN_HZ) as usize;
             let buf = Arc::new(Mutex::new(VecDeque::with_capacity(frame * 2)));
+            let tap: Tap = Arc::new(Mutex::new(None));
+            let latency_us = Arc::new(AtomicU32::new(0));
+            let input = In {
+                channels,
+                keep: frame,
+                buf: buf.clone(),
+                tap: tap.clone(),
+                latency_us: latency_us.clone(),
+            };
             let stream = match supported.sample_format() {
-                SampleFormat::F32 => build::<f32>(&device, config, channels, frame, buf.clone()),
-                SampleFormat::I16 => build::<i16>(&device, config, channels, frame, buf.clone()),
-                SampleFormat::I32 => build::<i32>(&device, config, channels, frame, buf.clone()),
-                SampleFormat::U16 => build::<u16>(&device, config, channels, frame, buf.clone()),
+                SampleFormat::F32 => build::<f32>(&device, config, input),
+                SampleFormat::I16 => build::<i16>(&device, config, input),
+                SampleFormat::I32 => build::<i32>(&device, config, input),
+                SampleFormat::U16 => build::<u16>(&device, config, input),
                 _ => return None,
             }?;
             stream.play().ok()?;
@@ -117,6 +133,9 @@ mod backend {
             Some(Mic {
                 latest,
                 stop,
+                tap,
+                latency_us,
+                sr: sr as u32,
                 _stream: stream,
             })
         }
@@ -124,6 +143,17 @@ mod backend {
         /// The note sounding now, if any.
         pub fn heard(&self) -> Option<Heard> {
             *self.latest.lock().unwrap()
+        }
+
+        pub fn record(&self) {
+            *self.tap.lock().unwrap() = Some(Vec::with_capacity(self.sr as usize * 120));
+        }
+
+        /// The input since `record`, its sample rate and the input latency in seconds.
+        pub fn stop_recording(&self) -> Option<(Vec<f32>, u32, f32)> {
+            let pcm = self.tap.lock().unwrap().take()?;
+            let latency = self.latency_us.load(Ordering::Relaxed) as f32 / 1e6;
+            Some((pcm, self.sr, latency))
         }
     }
 
@@ -133,12 +163,18 @@ mod backend {
         }
     }
 
-    fn build<T: SizedSample>(
-        device: &cpal::Device,
-        config: cpal::StreamConfig,
+    struct In {
         channels: usize,
         keep: usize,
         buf: Arc<Mutex<VecDeque<f32>>>,
+        tap: Tap,
+        latency_us: Arc<AtomicU32>,
+    }
+
+    fn build<T: SizedSample>(
+        device: &cpal::Device,
+        config: cpal::StreamConfig,
+        i: In,
     ) -> Option<cpal::Stream>
     where
         f32: FromSample<T>,
@@ -146,13 +182,23 @@ mod backend {
         device
             .build_input_stream(
                 config,
-                move |data: &[T], _| {
-                    // Never block the audio thread: skip a buffer rather than wait.
-                    let Ok(mut b) = buf.try_lock() else { return };
-                    for frame in data.chunks(channels) {
-                        b.push_back(<f32 as FromSample<T>>::from_sample_(frame[0]));
+                move |data: &[T], info: &cpal::InputCallbackInfo| {
+                    let ts = info.timestamp();
+                    let lat = ts.callback.duration_since(ts.capture).as_micros();
+                    i.latency_us.store(lat as u32, Ordering::Relaxed);
+                    let mono = data
+                        .chunks(i.channels)
+                        .map(|f| <f32 as FromSample<T>>::from_sample_(f[0]));
+                    // Only `record` and `stop_recording` take this lock, so it is almost never busy.
+                    if let Ok(mut tap) = i.tap.try_lock() {
+                        if let Some(r) = tap.as_mut() {
+                            r.extend(mono.clone());
+                        }
                     }
-                    while b.len() > keep * 2 {
+                    // Never block the audio thread: skip a buffer rather than wait.
+                    let Ok(mut b) = i.buf.try_lock() else { return };
+                    b.extend(mono);
+                    while b.len() > i.keep * 2 {
                         b.pop_front();
                     }
                 },
@@ -175,6 +221,12 @@ mod backend {
         }
 
         pub fn heard(&self) -> Option<Heard> {
+            None
+        }
+
+        pub fn record(&self) {}
+
+        pub fn stop_recording(&self) -> Option<(Vec<f32>, u32, f32)> {
             None
         }
     }
