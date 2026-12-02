@@ -513,23 +513,42 @@ The seven modes come from one scale. Other scales have modes too, and some are s
 - **Harmonic minor** exists to give minor keys a *major* V chord: in A minor, G# instead of G turns Em into E7, which pulls hard back to Am.
 - **Phrygian dominant** is the 5th mode of harmonic minor. Play it over that V7 chord: over E7 in A minor, E Phrygian dominant uses the notes of A harmonic minor.
 - **Melodic minor** (jazz minor) is minor with a major upper half. Its modes are the core of jazz improvisation: Lydian dominant over 7#11 chords, altered over V7 chords before they resolve.
+- **Ukrainian Dorian** (Dorian #4), the 4th mode of harmonic minor, is the sound of klezmer and Romanian folk; over i–II7 it dances.
+- **Bebop scales** add one chromatic passing note to a seven-note scale, so a line of eighth notes starting on a chord tone puts every chord tone on a beat.
 - **Blues scales** add one chromatic 'blue note' to a pentatonic.
+- **Japanese and gamelan scales** (Hirajoshi, In-sen, Kumoi, Iwato, Pelog) are pentatonics with half steps: they sound instantly 'elsewhere'.
 - **Symmetric** scales repeat a pattern (whole tone, or half-whole), so they only have a few different transpositions.
 
 ## Harmonic minor family
 
-| Scale             | Formula          | In C             | Tonic chord |
-| ----------------- | ---------------- | ---------------- | ----------- |
-| Harmonic minor    | 1 2 b3 4 5 b6 7  | C D Eb F G Ab B  | Cm(maj7)    |
-| Phrygian dominant | 1 b2 3 4 5 b6 b7 | C Db E F G Ab Bb | C7          |
+| Scale             | Formula           | In C              | Tonic chord |
+| ----------------- | ----------------- | ----------------- | ----------- |
+| Harmonic minor    | 1 2 b3 4 5 b6 7   | C D Eb F G Ab B   | Cm(maj7)    |
+| Locrian #6        | 1 b2 b3 4 b5 6 b7 | C Db Eb F Gb A Bb | Cm7b5       |
+| Ionian #5         | 1 2 3 4 #5 6 7    | C D E F G# A B    | Cmaj7#5     |
+| Ukrainian Dorian  | 1 2 b3 #4 5 6 b7  | C D Eb F# G A Bb  | Cm7         |
+| Phrygian dominant | 1 b2 3 4 5 b6 b7  | C Db E F G Ab Bb  | C7          |
+| Lydian #2         | 1 #2 3 #4 5 6 7   | C D# E F# G A B   | Cmaj7       |
 
 ## Melodic minor family
 
-| Scale           | Formula            | In C               | Tonic chord |
-| --------------- | ------------------ | ------------------ | ----------- |
-| Melodic minor   | 1 2 b3 4 5 6 7     | C D Eb F G A B     | Cm(maj7)    |
-| Lydian dominant | 1 2 3 #4 5 6 b7    | C D E F# G A Bb    | C7          |
-| Altered         | 1 b2 #2 3 #4 b6 b7 | C Db D# E F# Ab Bb | Cm7b5       |
+| Scale            | Formula            | In C               | Tonic chord |
+| ---------------- | ------------------ | ------------------ | ----------- |
+| Melodic minor    | 1 2 b3 4 5 6 7     | C D Eb F G A B     | Cm(maj7)    |
+| Dorian b2        | 1 b2 b3 4 5 6 b7   | C Db Eb F G A Bb   | Cm7         |
+| Lydian augmented | 1 2 3 #4 #5 6 7    | C D E F# G# A B    | Cmaj7#5     |
+| Lydian dominant  | 1 2 3 #4 5 6 b7    | C D E F# G A Bb    | C7          |
+| Mixolydian b6    | 1 2 3 4 5 b6 b7    | C D E F G Ab Bb    | C7          |
+| Locrian #2       | 1 2 b3 4 b5 b6 b7  | C D Eb F Gb Ab Bb  | Cm7b5       |
+| Altered          | 1 b2 #2 3 #4 b6 b7 | C Db D# E F# Ab Bb | Cm7b5       |
+
+## Bebop
+
+| Scale          | Formula           | In C              | Tonic chord |
+| -------------- | ----------------- | ----------------- | ----------- |
+| Bebop major    | 1 2 3 4 5 #5 6 7  | C D E F G G# A B  | -           |
+| Bebop dominant | 1 2 3 4 5 6 b7 7  | C D E F G A Bb B  | -           |
+| Bebop Dorian   | 1 2 b3 3 4 5 6 b7 | C D Eb E F G A Bb | -           |
 
 ## Blues
 
@@ -549,13 +568,24 @@ The seven modes come from one scale. Other scales have modes too, and some are s
 | Minor pentatonic | 1 b3 4 5 b7  | C Eb F G Bb  | -           |
 | Hirajoshi        | 1 2 b3 5 b6  | C D Eb G Ab  | -           |
 | In-sen           | 1 b2 4 5 b7  | C Db F G Bb  | -           |
+| Kumoi            | 1 2 b3 5 6   | C D Eb G A   | -           |
+| Iwato            | 1 b2 4 b5 b7 | C Db F Gb Bb | -           |
+| Pelog            | 1 b2 b3 5 b6 | C Db Eb G Ab | -           |
 
 ## Exotic / world
 
-| Scale                 | Formula          | In C             | Tonic chord |
-| --------------------- | ---------------- | ---------------- | ----------- |
-| Double harmonic major | 1 b2 3 4 5 b6 7  | C Db E F G Ab B  | Cmaj7       |
-| Hungarian minor       | 1 2 b3 #4 5 b6 7 | C D Eb F# G Ab B | Cm(maj7)    |
+| Scale                 | Formula              | In C                 | Tonic chord |
+| --------------------- | -------------------- | -------------------- | ----------- |
+| Double harmonic major | 1 b2 3 4 5 b6 7      | C Db E F G Ab B      | Cmaj7       |
+| Harmonic major        | 1 2 3 4 5 b6 7       | C D E F G Ab B       | Cmaj7       |
+| Neapolitan minor      | 1 b2 b3 4 5 b6 7     | C Db Eb F G Ab B     | Cm(maj7)    |
+| Neapolitan major      | 1 b2 b3 4 5 6 7      | C Db Eb F G A B      | Cm(maj7)    |
+| Hungarian minor       | 1 2 b3 #4 5 b6 7     | C D Eb F# G Ab B     | Cm(maj7)    |
+| Hungarian major       | 1 #2 3 #4 5 6 b7     | C D# E F# G A Bb     | C7          |
+| Persian               | 1 b2 3 4 b5 b6 7     | C Db E F Gb Ab B     | Cmaj7b5     |
+| Spanish 8-tone        | 1 b2 #2 3 4 b5 b6 b7 | C Db D# E F Gb Ab Bb | -           |
+| Enigmatic             | 1 b2 3 #4 #5 #6 7    | C Db E F# G# A# B    | Cmaj7#5     |
+| Prometheus            | 1 2 3 #4 6 b7        | C D E F# A Bb        | -           |
 
 ## Symmetric
 
@@ -564,6 +594,7 @@ The seven modes come from one scale. Other scales have modes too, and some are s
 | Whole tone              | 1 2 3 #4 #5 b7      | C D E F# G# Bb      | -           |
 | Diminished (half-whole) | 1 b2 #2 3 #4 5 6 b7 | C Db D# E F# G A Bb | -           |
 | Diminished (whole-half) | 1 2 b3 4 b5 b6 6 7  | C D Eb F Gb Ab A B  | -           |
+| Augmented               | 1 #2 3 5 #5 7       | C D# E G G# B       | -           |
 
 
 ---

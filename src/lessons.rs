@@ -658,7 +658,10 @@ The seven modes come from one scale. Other scales have modes too, and some are s
 - **Harmonic minor** exists to give minor keys a *major* V chord: in A minor, G# instead of G turns Em into E7, which pulls hard back to Am.
 - **Phrygian dominant** is the 5th mode of harmonic minor. Play it over that V7 chord: over E7 in A minor, E Phrygian dominant uses the notes of A harmonic minor.
 - **Melodic minor** (jazz minor) is minor with a major upper half. Its modes are the core of jazz improvisation: Lydian dominant over 7#11 chords, altered over V7 chords before they resolve.
+- **Ukrainian Dorian** (Dorian #4), the 4th mode of harmonic minor, is the sound of klezmer and Romanian folk; over i–II7 it dances.
+- **Bebop scales** add one chromatic passing note to a seven-note scale, so a line of eighth notes starting on a chord tone puts every chord tone on a beat.
 - **Blues scales** add one chromatic 'blue note' to a pentatonic.
+- **Japanese and gamelan scales** (Hirajoshi, In-sen, Kumoi, Iwato, Pelog) are pentatonics with half steps: they sound instantly 'elsewhere'.
 - **Symmetric** scales repeat a pattern (whole tone, or half-whole), so they only have a few different transpositions.
 
 ",
@@ -666,6 +669,7 @@ The seven modes come from one scale. Other scales have modes too, and some are s
     for fam in [
         Family::HarmonicMinor,
         Family::MelodicMinor,
+        Family::Bebop,
         Family::Blues,
         Family::Pentatonic,
         Family::Exotic,

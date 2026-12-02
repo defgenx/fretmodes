@@ -43,7 +43,8 @@ OPTIONS
   -p, --position <n>     show only fingering position n (1-based)
   -d, --degrees          label notes by degree (1 b3 5...) instead of name
       --bpm <n>          tempo for `play` and `jam` (default 110; the groove's own for `jam`)
-      --groove <id>      feel for `jam`: pop, funk, rock, halftime, dream, shuffle
+      --groove <id>      feel for `jam`: pop, funk, rock, halftime, dream, shuffle,
+                         swing, bossa, bulgar
       --wav <file>       `jam`: write the backing track to a WAV file instead of playing it
       --loops <n>        `jam --wav`: times through the progression (default: about a minute)
       --mute <parts>     `jam`: leave out drums, bass and/or guitar (e.g. --mute bass,guitar)

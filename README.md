@@ -2,7 +2,7 @@
 
 **Learn the guitar modes on the whole fretboard, with sound.**
 
-Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian, Locrian, and the scales around them: pentatonics, the Egyptian scale, blues, harmonic and melodic minor, Phrygian dominant, double harmonic, whole tone, diminished... All of them on all 24 frets, in six tunings, with synthesised guitar sound, lessons and exercises, and a backing band to jam with that hears what you play.
+Ionian, Dorian, Phrygian, Lydian, Mixolydian, Aeolian, Locrian, and the scales around them: pentatonics, the Egyptian scale, blues, harmonic and melodic minor and all their modes, Phrygian dominant, Ukrainian Dorian, bebop, Japanese and gamelan scales, Neapolitan, Hungarian, Persian, Verdi's enigmatic scale, whole tone, diminished, augmented: 49 scales. All of them on all 24 frets, in six tunings, with synthesised guitar sound, lessons and exercises, and a backing band to jam with that hears what you play.
 
 One native binary written in Rust: a graphical app, the same app in the terminal, and command-line tools. No runtime, no internet: the guitars are synthesised, and the drum kit is six one-shots generated once with ElevenLabs and embedded in the binary.
 
@@ -43,7 +43,7 @@ In a terminal the root is red, the colour notes (here the b7, F) are yellow, and
 | **2 Fretboard** | Any scale on any root across the whole neck. Show note names or degrees, step through the fingering positions (3 notes per string, or 2 for pentatonics), play the scale or the tonic chord, or run a drone on the root. Click a fret to hear it. A circular diagram of the 12 notes shows the scale's interval pattern: modes of the same scale are rotations of the same pattern. |
 | **3 Compare** | Pick a melody scale (say *Egyptian*) and see over which scales it fits from the same root: whether it clashes, whether it carries the mode's colour note, which notes to add, and which other starting notes work. The fretboard overlay shows shared notes, clashes and missing notes. |
 | **4 Exercises** | Ear training (name the mode over a drone), colour notes, parent keys, naming a formula, and a fretboard hunt ("find the b6 of E Aeolian on the D string"). Three levels, with score and streak. |
-| **5 Jam** | A backing band (drums, bass, guitar) plays the progression that makes the mode sound like itself: Dorian's i7–IV7 as funk, Mixolydian's I–bVII–IV as rock, Lydian's I–II as a dreamy ballad, Phrygian's i–bII–bIII–bII in half-time, the 12-bar blues as a shuffle. The neck rings the current chord's tones in time with the beat, so you see where to land. Turn on **Listen to me** and play your guitar into the microphone: each note you play lights up on the neck, with a tuner and a score (notes in the scale, chord tones landed, colour notes). |
+| **5 Jam** | A backing band (drums, bass, guitar) plays the progression that makes the mode sound like itself: Dorian's i7–IV7 as funk, Mixolydian's I–bVII–IV as rock, Lydian's I–II as a dreamy ballad, Phrygian's i–bII–bIII–bII in half-time, the 12-bar blues as a shuffle, bebop over a swinging ii–V–I or jazz blues, Ukrainian Dorian as a klezmer bulgar, harmonic major as bossa nova. The neck rings the current chord's tones in time with the beat, so you see where to land. Turn on **Listen to me** and play your guitar into the microphone: each note you play lights up on the neck, with a tuner and a score (notes in the scale, chord tones landed, colour notes). |
 
 ## Jam over a mode
 
@@ -129,7 +129,7 @@ fretmodes lessons [N]          print the lessons
   -p, --position <n>     only fingering position n
   -d, --degrees          label by degree (1 b3 5) instead of note name
       --bpm <n>          tempo for play and jam
-      --groove <id>      jam feel: pop, funk, rock, halftime, dream, shuffle
+      --groove <id>      jam feel: pop, funk, rock, halftime, dream, shuffle, swing, bossa, bulgar
       --wav <file>       jam: write the backing track to a WAV file
       --mute <parts>     jam: leave out drums, bass and/or guitar
 ```

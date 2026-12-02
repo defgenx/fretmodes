@@ -181,6 +181,51 @@ pub static GROOVES: &[Groove] = &[
         comp: "...D.....D..",
         fill: "...X.....xXX",
     },
+    Groove {
+        id: "swing",
+        name: "Jazz swing",
+        bpm: 152,
+        steps_per_beat: 3,
+        swing: 0.0,
+        kick: "g..g..g..g..",
+        snare: "......g....g",
+        hat: "x..x.xx..x.x",
+        open_hat: "............",
+        rim: "...x.....x..",
+        bass: "x..3..5..>..",
+        comp: "d....u......",
+        fill: "......g..gXX",
+    },
+    Groove {
+        id: "bossa",
+        name: "Bossa nova",
+        bpm: 132,
+        steps_per_beat: 4,
+        swing: 0.0,
+        kick: "x..gx..gx..gx..g",
+        snare: "................",
+        hat: "x.x.x.x.x.x.x.x.",
+        open_hat: "................",
+        rim: "x..x..x...x..x..",
+        bass: "x.....5.x.....5.",
+        comp: "d..u..d...u..d..",
+        fill: "............x.xx",
+    },
+    Groove {
+        id: "bulgar",
+        name: "Klezmer bulgar",
+        bpm: 138,
+        steps_per_beat: 4,
+        swing: 0.0,
+        kick: "x..x..x.x..x..x.",
+        snare: "....X.......X...",
+        hat: "x.x.x.x.x.x.x.x.",
+        open_hat: "................",
+        rim: "................",
+        bass: "x..5..o.x..5..>.",
+        comp: "..D...D...D...D.",
+        fill: "....X.......XXXX",
+    },
 ];
 
 fn groove(id: &str) -> &'static Groove {
@@ -339,6 +384,20 @@ fn progression(id: &str) -> Option<&'static [usize]> {
         "lydian-dominant" => &[0, 1],
         "double-harmonic" => &[0, 1],
         "hungarian-minor" => &[0, 4],
+        "locrian-sharp6" => &[0, 1],
+        "ionian-sharp5" => &[0, 3],
+        "ukrainian-dorian" => &[0, 1],
+        "lydian-sharp2" => &[0, 1],
+        "dorian-b2" => &[0, 1],
+        "lydian-augmented" => &[0, 1],
+        "mixolydian-b6" => &[0, 3],
+        "locrian-sharp2" => &[0, 6],
+        "harmonic-major" => &[0, 3],
+        "neapolitan-minor" => &[0, 1, 4, 0],
+        "neapolitan-major" => &[0, 1],
+        "hungarian-major" => &[0, 1],
+        "persian" => &[0, 1],
+        "enigmatic" => &[0],
         _ => return None,
     })
 }
@@ -354,14 +413,31 @@ const FALLBACK_HOSTS: [&str; 7] = [
     "locrian",
 ];
 
+/// Scales that play over another scale's chords: (host, its degrees).
+fn borrowed(id: &str) -> Option<(&'static str, &'static [usize])> {
+    Some(match id {
+        "bebop-major" => ("ionian", &[1, 4, 0, 0]),
+        "bebop-dorian" => ("dorian", &[0, 3]),
+        "spanish-8" => ("phrygian-dominant", &[0, 1]),
+        _ => return None,
+    })
+}
+
 fn groove_for(id: &str) -> &'static Groove {
     groove(match id {
         "ionian" | "major-pentatonic" | "yo" => "pop",
         "dorian" | "melodic-minor" => "funk",
         "phrygian" | "locrian" | "phrygian-dominant" | "in-sen" | "double-harmonic"
-        | "hungarian-minor" | "harmonic-minor" => "halftime",
-        "lydian" | "lydian-dominant" | "whole-tone" | "hirajoshi" => "dream",
+        | "hungarian-minor" | "harmonic-minor" | "iwato" | "locrian-sharp6" | "dorian-b2"
+        | "neapolitan-minor" | "persian" | "spanish-8" => "halftime",
+        "lydian" | "lydian-dominant" | "whole-tone" | "hirajoshi" | "kumoi" | "pelog"
+        | "lydian-augmented" | "lydian-sharp2" | "ionian-sharp5" | "enigmatic" | "prometheus"
+        | "augmented" => "dream",
         "blues" | "major-blues" => "shuffle",
+        "bebop-major" | "bebop-dominant" | "bebop-dorian" | "altered" | "half-whole"
+        | "whole-half" | "locrian-sharp2" => "swing",
+        "harmonic-major" | "mixolydian-b6" | "neapolitan-major" => "bossa",
+        "ukrainian-dorian" | "hungarian-major" => "bulgar",
         _ => "rock",
     })
 }
@@ -380,7 +456,7 @@ fn twelve_bar() -> Vec<Chord> {
 
 pub fn vamp(s: &'static Scale) -> Vamp {
     let groove = groove_for(s.id);
-    if s.id == "blues" || s.id == "major-blues" {
+    if matches!(s.id, "blues" | "major-blues" | "bebop-dominant") {
         return Vamp {
             chords: twelve_bar(),
             groove,
@@ -391,6 +467,14 @@ pub fn vamp(s: &'static Scale) -> Vamp {
         let bars = if degs.len() <= 2 { 2 } else { 1 };
         degs.iter().map(|&d| diatonic(host, d, bars)).collect()
     };
+    if let Some((h, degs)) = borrowed(s.id) {
+        let h = theory::scale(h).expect("known host");
+        return Vamp {
+            chords: build(h, degs),
+            groove,
+            host: Some(h),
+        };
+    }
     if s.len() == 7 {
         if let Some(degs) = progression(s.id) {
             return Vamp {
@@ -707,6 +791,45 @@ mod tests {
                 assert_eq!(c.pc_mask(0) & !set, 0, "{} {}", s.id, c.numeral());
             }
         }
+    }
+
+    #[test]
+    fn every_chord_has_a_name() {
+        for s in SCALES {
+            for c in vamp(s).chords {
+                assert_ne!(chord_suffix(&c.tones), "?", "{} {:?}", s.id, c.tones);
+            }
+        }
+    }
+
+    #[test]
+    fn new_scales_get_their_own_band() {
+        let names = |id: &str, key: &str| -> (Vec<String>, &str) {
+            let v = vamp(scale(id).unwrap());
+            let k = Note::parse(key).unwrap();
+            (v.chords.iter().map(|c| c.name(k)).collect(), v.groove.id)
+        };
+        assert_eq!(
+            names("bebop-major", "C"),
+            (
+                vec!["Dm7".into(), "G7".into(), "Cmaj7".into(), "Cmaj7".into()],
+                "swing"
+            )
+        );
+        assert_eq!(names("bebop-dominant", "F").0.len(), 12);
+        assert_eq!(
+            names("ukrainian-dorian", "D"),
+            (vec!["Dm7".into(), "E7".into()], "bulgar")
+        );
+        assert_eq!(
+            names("harmonic-major", "C"),
+            (vec!["Cmaj7".into(), "Fm(maj7)".into()], "bossa")
+        );
+        assert_eq!(names("kumoi", "A").1, "dream");
+        assert_eq!(
+            vamp(scale("pelog").unwrap()).host.map(|h| h.id),
+            Some("phrygian")
+        );
     }
 
     #[test]
